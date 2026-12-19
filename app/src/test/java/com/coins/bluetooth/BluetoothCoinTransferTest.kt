@@ -121,6 +121,49 @@ class BluetoothCoinTransferTest {
         }
     }
 
+    @Test
+    fun testConnectionPermissionsOnAndroid12OnlyRequireConnect() {
+        mockkStatic(ContextCompat::class)
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH_CONNECT)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH_SCAN)
+        } returns android.content.pm.PackageManager.PERMISSION_DENIED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.ACCESS_FINE_LOCATION)
+        } returns android.content.pm.PackageManager.PERMISSION_DENIED
+
+        assertTrue(bluetoothTransfer.hasConnectionPermissions(31))
+        assertTrue(bluetoothTransfer.getConnectionPermissionsToRequest(31).isEmpty())
+    }
+
+    @Test
+    fun testDiscoveryPermissionsOnAndroid10RequireFineLocation() {
+        mockkStatic(ContextCompat::class)
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH_ADMIN)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.ACCESS_FINE_LOCATION)
+        } returns android.content.pm.PackageManager.PERMISSION_DENIED
+
+        assertFalse(bluetoothTransfer.hasDiscoveryPermissions(30))
+        assertEquals(
+            listOf(android.Manifest.permission.ACCESS_FINE_LOCATION),
+            bluetoothTransfer.getDiscoveryPermissionsToRequest(30)
+        )
+
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.ACCESS_FINE_LOCATION)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+
+        assertTrue(bluetoothTransfer.hasDiscoveryPermissions(30))
+    }
+
     // ============================================
     // Coin Serialization Tests
     // ============================================

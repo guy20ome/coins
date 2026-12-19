@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.coins.bluetooth.BluetoothCoinTransfer
+import com.coins.bluetooth.BluetoothState
 import com.coins.bluetooth.TransferResult
 import com.coins.data.PreferencesHelper
 import com.coins.location.LocationHelper
@@ -48,6 +49,7 @@ fun SendScreen(
     var availableCoins by rememberSaveable { mutableStateOf<List<Coin>>(emptyList()) }
     var selectedCoinIds by rememberSaveable { mutableStateOf(setOf<String>()) }
     var isScanning by rememberSaveable { mutableStateOf(false) }
+    var isConnecting by rememberSaveable { mutableStateOf(false) }
     var discoveredDevices by rememberSaveable { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
     var selectedDevice by rememberSaveable { mutableStateOf<BluetoothDevice?>(null) }
     var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
@@ -58,6 +60,10 @@ fun SendScreen(
     
     // Bluetooth transfer instance
     val bluetoothTransfer = remember { BluetoothCoinTransfer.create(context) }
+
+    DisposableEffect(bluetoothTransfer) {
+        onDispose { bluetoothTransfer.stop() }
+    }
     
     // Collect flows
     LaunchedEffect(Unit) {
@@ -71,6 +77,13 @@ fun SendScreen(
             balance = balanceValue
         }
     }
+
+    LaunchedEffect(bluetoothTransfer) {
+        bluetoothTransfer.state.collectLatest { state ->
+            isScanning = state is BluetoothState.Scanning
+            isConnecting = state is BluetoothState.Connecting
+        }
+    }
     
     val snackbarHostState = remember { SnackbarHostState() }
     
@@ -79,7 +92,7 @@ fun SendScreen(
         discoveredDevices = emptyList()
         
         // Use the new Bluetooth API
-        if (bluetoothTransfer.hasBluetoothPermissions()) {
+        if (bluetoothTransfer.hasDiscoveryPermissions()) {
             if (bluetoothTransfer.isBluetoothEnabled()) {
                 // Start BLE scanning
                 bluetoothTransfer.startDiscovery(
@@ -108,10 +121,11 @@ fun SendScreen(
     val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        if (permissions.values.any { it }) {
+        if (permissions.all { it.value } && bluetoothTransfer.hasDiscoveryPermissions()) {
             startBluetoothScan()
         } else {
-            errorMessage = "Bluetooth permissions required to scan for devices"
+            errorMessage = "Bluetooth and location permissions are required to scan for devices"
+            isScanning = false
         }
     }
     
@@ -127,41 +141,30 @@ fun SendScreen(
     }
     
     fun checkAndRequestPermissions() {
-        // Use the new Bluetooth API
         if (!bluetoothTransfer.isBluetoothAvailable()) {
             errorMessage = "Bluetooth not supported on this device"
             return
         }
-        
+
         if (!bluetoothTransfer.isBluetoothEnabled()) {
-            // Request to enable Bluetooth
             val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            ) {
                 context.startActivity(enableBtIntent)
             } else {
                 errorMessage = "Bluetooth permission required to enable Bluetooth"
             }
             return
         }
-        
-        // Check and request Bluetooth permissions
-        if (bluetoothTransfer.hasBluetoothPermissions()) {
+
+        val missingPermissions = bluetoothTransfer.getDiscoveryPermissionsToRequest()
+        if (missingPermissions.isEmpty() && bluetoothTransfer.hasDiscoveryPermissions()) {
             startBluetoothScan()
+        } else if (missingPermissions.isEmpty()) {
+            errorMessage = "Bluetooth permissions are required to scan for devices"
         } else {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                bluetoothPermissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.BLUETOOTH_SCAN,
-                        Manifest.permission.BLUETOOTH_CONNECT,
-                        Manifest.permission.ACCESS_FINE_LOCATION
-                    )
-                )
-            } else {
-                // For older Android versions, we need location permission
-                bluetoothPermissionLauncher.launch(
-                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-                )
-            }
+            bluetoothPermissionLauncher.launch(missingPermissions.toTypedArray())
         }
     }
     
@@ -434,6 +437,10 @@ fun SendScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Scan for Devices")
                         }
+                        Text(
+                            text = "On the other phone, open Receive Coins and tap Start Receiving. Accept any Bluetooth pairing request.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
                 
@@ -484,9 +491,11 @@ fun SendScreen(
                         }
                         
                         // Connect to the selected device and send coins
+                        isConnecting = true
                         bluetoothTransfer.connectToDevice(
                             device = selectedDevice!!,
                             onConnected = {
+                                isConnecting = false
                                 // Connection established, now send each selected coin
                                 selectedCoinIds.forEach { coinId ->
                                     val coin = coins.find { it.coinId == coinId || it.generateCoinId() == coinId }
@@ -509,14 +518,15 @@ fun SendScreen(
                                 selectedDevice = null
                             },
                             onError = { error ->
+                                isConnecting = false
                                 errorMessage = "Failed to connect: $error"
                             }
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = selectedCoinIds.isNotEmpty() && selectedDevice != null && gpsCoordinate.isNotEmpty(),
+                    enabled = selectedCoinIds.isNotEmpty() && selectedDevice != null && gpsCoordinate.isNotEmpty() && !isConnecting,
                 ) {
-                    Text("Send Selected Coins")
+                    Text(if (isConnecting) "Connecting..." else "Send Selected Coins")
                 }
             }
         },

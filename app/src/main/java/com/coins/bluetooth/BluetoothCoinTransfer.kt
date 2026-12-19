@@ -17,6 +17,8 @@ import com.coins.model.Coin
 import com.coins.model.Wallet
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -182,7 +184,7 @@ class BluetoothCoinTransfer(private val context: Context) {
     private val _transferChannel = Channel<TransferResult>(Channel.UNLIMITED)
     val transferResults: Flow<TransferResult> = _transferChannel.receiveAsFlow()
     
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     
     /**
      * Check if Bluetooth is available on this device.
@@ -224,6 +226,58 @@ class BluetoothCoinTransfer(private val context: Context) {
                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADMIN) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun hasConnectionPermissions(): Boolean {
+        return hasConnectionPermissions(android.os.Build.VERSION.SDK_INT)
+    }
+
+    @SuppressLint("InlinedApi")
+    internal fun hasConnectionPermissions(sdkInt: Int): Boolean {
+        if (sdkInt >= android.os.Build.VERSION_CODES.S) {
+            return ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        }
+        return hasBluetoothPermissions(sdkInt)
+    }
+
+    fun getConnectionPermissionsToRequest(): List<String> {
+        return getConnectionPermissionsToRequest(android.os.Build.VERSION.SDK_INT)
+    }
+
+    @SuppressLint("InlinedApi")
+    internal fun getConnectionPermissionsToRequest(sdkInt: Int): List<String> {
+        if (sdkInt < android.os.Build.VERSION_CODES.S) return emptyList()
+        return listOf(Manifest.permission.BLUETOOTH_CONNECT).filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun hasDiscoveryPermissions(): Boolean {
+        return hasDiscoveryPermissions(android.os.Build.VERSION.SDK_INT)
+    }
+
+    internal fun hasDiscoveryPermissions(sdkInt: Int): Boolean {
+        return hasBluetoothPermissions(sdkInt) && getDiscoveryPermissionsToRequest(sdkInt).isEmpty()
+    }
+
+    fun getDiscoveryPermissionsToRequest(): List<String> {
+        return getDiscoveryPermissionsToRequest(android.os.Build.VERSION.SDK_INT)
+    }
+
+    @SuppressLint("InlinedApi")
+    internal fun getDiscoveryPermissionsToRequest(sdkInt: Int): List<String> {
+        val requiredPermissions = when {
+            sdkInt >= android.os.Build.VERSION_CODES.S -> listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            )
+            sdkInt >= android.os.Build.VERSION_CODES.Q -> listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            else -> listOf(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        return requiredPermissions.filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+    }
+
     /**
      * Safely get the device name or fallback to its MAC address or unknown.
      */
@@ -247,7 +301,7 @@ class BluetoothCoinTransfer(private val context: Context) {
     fun startServer(onCoinReceived: (Coin) -> Unit, onError: (String) -> Unit) {
         scope.launch {
             try {
-                if (!hasBluetoothPermissions()) {
+                if (!hasConnectionPermissions()) {
                     _state.emit(BluetoothState.PermissionsDenied)
                     onError("Bluetooth permissions required")
                     return@launch
@@ -265,6 +319,7 @@ class BluetoothCoinTransfer(private val context: Context) {
                     return@launch
                 }
                 
+                stopDiscovery()
                 _state.emit(BluetoothState.Advertising)
                 Log.d(TAG, "Starting server")
                 
@@ -273,13 +328,17 @@ class BluetoothCoinTransfer(private val context: Context) {
                     "CoinTransferServer",
                     COIN_TRANSFER_UUID
                 )
+                if (tempServerSocket == null) {
+                    _state.emit(BluetoothState.Error("Unable to start Bluetooth server", null))
+                    onError("Unable to start Bluetooth server")
+                    return@launch
+                }
                 
                 // Atomic assignment
                 serverSocket = tempServerSocket
                 
-                tempServerSocket?.let { socket ->
+                tempServerSocket.let { socket ->
                     Log.d(TAG, "Server waiting for connection...")
-                    onError("Waiting for connection...")
                     
                     // Server loop - keep accepting connections
                     var shouldContinue = true
@@ -287,7 +346,7 @@ class BluetoothCoinTransfer(private val context: Context) {
                         try {
                             val clientSocket = socket.accept()
                             Log.d(TAG, "Server accepted connection from ${clientSocket.remoteDevice?.getSafeName()}")
-                            handleConnectedSocket(clientSocket, onCoinReceived, onError)
+                            handleConnectedSocket(clientSocket, onCoinReceived, onError) {}
                         } catch (e: IOException) {
                             Log.e(TAG, "Error accepting connection", e)
                             shouldContinue = false
@@ -296,9 +355,12 @@ class BluetoothCoinTransfer(private val context: Context) {
                     
                     Log.d(TAG, "Server loop exited")
                 }
-                
-                // Clear reference when done
-                serverSocket = null
+
+                if (serverSocket === tempServerSocket) {
+                    _state.tryEmit(BluetoothState.Error("Bluetooth server stopped unexpectedly", null))
+                    onError("Bluetooth server stopped unexpectedly")
+                    serverSocket = null
+                }
                 Log.d(TAG, "Server stopped")
                 
             } catch (e: SecurityException) {
@@ -347,7 +409,7 @@ class BluetoothCoinTransfer(private val context: Context) {
     ) {
         scope.launch {
             try {
-                if (!hasBluetoothPermissions()) {
+                if (!hasConnectionPermissions()) {
                     _state.emit(BluetoothState.PermissionsDenied)
                     onError("Bluetooth permissions required")
                     return@launch
@@ -364,7 +426,8 @@ class BluetoothCoinTransfer(private val context: Context) {
                     onError("Bluetooth not enabled")
                     return@launch
                 }
-                
+
+                stopDiscovery()
                 _state.emit(BluetoothState.Connecting(device))
                 Log.d(TAG, "Connecting to device: ${device.getSafeName()}")
                 
@@ -372,22 +435,47 @@ class BluetoothCoinTransfer(private val context: Context) {
                 val socket = device.createRfcommSocketToServiceRecord(COIN_TRANSFER_UUID)
                 
                 // Connect with timeout
+                var keepSocketOpen = false
                 try {
-                    withTimeout(CONNECTION_TIMEOUT_MS) {
-                        socket.connect()
+                    val connection = scope.async { socket.connect() }
+                    try {
+                        withTimeout(CONNECTION_TIMEOUT_MS) {
+                            connection.await()
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        connection.cancel()
+                        try {
+                            socket.close()
+                        } catch (closeError: IOException) {
+                            Log.w(TAG, "Error closing socket", closeError)
+                        }
+                        throw e
                     }
                     clientSocket = socket
                     Log.d(TAG, "Connected to device: ${device.getSafeName()}")
-                    
-                    // Start the connected thread to handle communication
-                    handleConnectedSocket(socket, onCoinReceived, onError)
-                    
+
+                    val handshakeChannel = Channel<Unit>(Channel.CONFLATED)
+                    handleConnectedSocket(socket, onCoinReceived, onError) {
+                        handshakeChannel.trySend(Unit)
+                    }
+                    withTimeout(HANDSHAKE_TIMEOUT_MS) {
+                        handshakeChannel.receive()
+                    }
+
                     _state.emit(BluetoothState.Connected(device))
                     onConnected()
-                    
+                    keepSocketOpen = true
                 } catch (e: TimeoutCancellationException) {
-                    socket.close()
-                    throw IOException("Connection timed out after ${CONNECTION_TIMEOUT_MS}ms")
+                    throw IOException("Connection or Bluetooth handshake timed out")
+                } finally {
+                    if (!keepSocketOpen) {
+                        disconnect()
+                        try {
+                            socket.close()
+                        } catch (closeError: IOException) {
+                            Log.w(TAG, "Error closing socket", closeError)
+                        }
+                    }
                 }
                 
             } catch (e: SecurityException) {
@@ -426,9 +514,10 @@ class BluetoothCoinTransfer(private val context: Context) {
     private fun handleConnectedSocket(
         socket: BluetoothSocket,
         onCoinReceived: (Coin) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onHandshakeComplete: () -> Unit
     ) {
-        connectedThread = ConnectedThread(socket, onCoinReceived, onError)
+        connectedThread = ConnectedThread(socket, onCoinReceived, onError, onHandshakeComplete)
         connectedThread?.start()
     }
     
@@ -515,17 +604,11 @@ class BluetoothCoinTransfer(private val context: Context) {
      */
     private var discoveryReceiver: BroadcastReceiver? = null
 
-    /**
-     * Start discovering nearby Bluetooth devices.
-     *
-     * @param onDeviceDiscovered Callback when a device is discovered
-     * @param onError Callback when an error occurs
-     */
     @SuppressLint("MissingPermission")
     fun startDiscovery(onDeviceDiscovered: (BluetoothDevice) -> Unit, onError: (String) -> Unit) {
         scope.launch {
             try {
-                if (!hasBluetoothPermissions()) {
+                if (!hasDiscoveryPermissions()) {
                     _state.emit(BluetoothState.PermissionsDenied)
                     onError("Bluetooth permissions required")
                     return@launch
@@ -543,30 +626,27 @@ class BluetoothCoinTransfer(private val context: Context) {
                     return@launch
                 }
 
-                // Clear previous discoveries
-                discoveredDevicesSet.clear()
-                
-                if (bluetoothAdapter?.startDiscovery() != true) {
-                    Log.e(TAG, "Failed to start discovery")
-                    _state.emit(BluetoothState.Error("Failed to start discovery", null))
-                    onError("Failed to start discovery")
-                    return@launch
+                stopDiscovery()
+                val filter = IntentFilter().apply {
+                    addAction(BluetoothDevice.ACTION_FOUND)
+                    addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
                 }
-
-                _state.emit(BluetoothState.Scanning)
-                Log.d(TAG, "Discovery started")
-
-                // Register IntentFilter for ACTION_FOUND to discover devices
-                val filter = IntentFilter(BluetoothDevice.ACTION_FOUND)
-                discoveryReceiver = object : BroadcastReceiver() {
+                val receiver = object : BroadcastReceiver() {
                     override fun onReceive(context: Context?, intent: Intent) {
                         try {
-                            val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE) as BluetoothDevice?
-                            device?.let {
-                                // Only emit if this is a new device
-                                if (discoveredDevicesSet.add(device.address)) {
-                                    _discoveredDevices.tryEmit(it)
-                                    onDeviceDiscovered(it)
+                            when (intent.action) {
+                                BluetoothDevice.ACTION_FOUND -> {
+                                    val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE) as BluetoothDevice?
+                                    device?.let {
+                                        if (discoveredDevicesSet.add(it.address)) {
+                                            _discoveredDevices.tryEmit(it)
+                                            onDeviceDiscovered(it)
+                                        }
+                                    }
+                                }
+                                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                                    Log.d(TAG, "Discovery finished")
+                                    _state.tryEmit(BluetoothState.Idle)
                                 }
                             }
                         } catch (e: Exception) {
@@ -575,31 +655,34 @@ class BluetoothCoinTransfer(private val context: Context) {
                         }
                     }
                 }
-                
-                try {
-                    context.registerReceiver(discoveryReceiver, filter)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to register discovery receiver", e)
-                    _state.emit(BluetoothState.Error("Failed to register discovery receiver", e))
-                    onError("Failed to register discovery receiver")
+                discoveryReceiver = receiver
+                ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+
+                bluetoothAdapter?.bondedDevices?.forEach { device ->
+                    if (discoveredDevicesSet.add(device.address)) {
+                        _discoveredDevices.tryEmit(device)
+                        withContext(Dispatchers.Main) {
+                            onDeviceDiscovered(device)
+                        }
+                    }
+                }
+
+                if (bluetoothAdapter?.startDiscovery() != true) {
                     stopDiscovery()
+                    _state.emit(BluetoothState.Error("Failed to start discovery", null))
+                    onError("Failed to start discovery; paired devices can still be selected")
                     return@launch
                 }
 
-                // Also register for discovery ended
-                val filter2 = IntentFilter(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
-                context.registerReceiver(object : BroadcastReceiver() {
-                    override fun onReceive(context: Context?, intent: Intent) {
-                        Log.d(TAG, "Discovery finished")
-                        _state.tryEmit(BluetoothState.Idle)
-                    }
-                }, filter2)
-
+                _state.emit(BluetoothState.Scanning)
+                Log.d(TAG, "Discovery started")
             } catch (e: SecurityException) {
+                stopDiscovery()
                 Log.e(TAG, "Permission denied starting discovery", e)
                 _state.emit(BluetoothState.PermissionsDenied)
                 onError("Bluetooth permissions required: ${e.message}")
             } catch (e: Exception) {
+                stopDiscovery()
                 Log.e(TAG, "Error starting discovery", e)
                 _state.emit(BluetoothState.Error("Error starting discovery: ${e.message}", e))
                 onError("Error starting discovery: ${e.message}")
@@ -646,12 +729,14 @@ class BluetoothCoinTransfer(private val context: Context) {
     private inner class ConnectedThread(
         private val socket: BluetoothSocket,
         private val onCoinReceived: (Coin) -> Unit,
-        private val onError: (String) -> Unit
+        private val onError: (String) -> Unit,
+        private val onHandshakeComplete: () -> Unit
     ) : Thread() {
         
         private var isRunning = true
         private var inputStream: InputStream? = null
         private var outputStream: java.io.OutputStream? = null
+        @Volatile
         private var handshakeComplete = false
         private var isSender = false
         
@@ -680,6 +765,7 @@ class BluetoothCoinTransfer(private val context: Context) {
                 // Main read loop
                 while (isRunning && !isInterrupted) {
                     val bytes = inputStream?.read(buffer) ?: -1
+                    if (bytes == -1) break
                     if (bytes > 0) {
                         data += String(buffer, 0, bytes, Charsets.UTF_8)
                         
@@ -724,18 +810,20 @@ class BluetoothCoinTransfer(private val context: Context) {
                     is ProtocolMessage.Handshake -> {
                         Log.d(TAG, "Received handshake from ${socket.remoteDevice?.getSafeName()}")
                         // Receiver: respond to handshake
-                        if (!isSender) {
+                        if (!isSender && !handshakeComplete) {
                             sendHandshakeResponse()
                             handshakeComplete = true
                             _state.tryEmit(BluetoothState.Connected(socket.remoteDevice))
+                            onHandshakeComplete()
                         }
                     }
                     is ProtocolMessage.HandshakeResponse -> {
                         Log.d(TAG, "Received handshake response")
                         // Sender: handshake complete
-                        if (isSender) {
+                        if (isSender && !handshakeComplete) {
                             handshakeComplete = true
                             _state.tryEmit(BluetoothState.Connected(socket.remoteDevice))
+                            onHandshakeComplete()
                         }
                     }
                     is ProtocolMessage.CoinMessage -> {
@@ -820,6 +908,15 @@ class BluetoothCoinTransfer(private val context: Context) {
          */
         fun sendCoinMessage(coin: Coin, onAck: (Boolean, String?) -> Unit) {
             try {
+                if (!handshakeComplete) {
+                    onAck(false, "Bluetooth handshake is not complete")
+                    return
+                }
+                val stream = outputStream
+                if (stream == null) {
+                    onAck(false, "Bluetooth connection is not ready")
+                    return
+                }
                 val messageId = generateMessageId()
                 val coinMessage = ProtocolMessage.CoinMessage(messageId, coin)
                 val message = serializeProtocolMessage(coinMessage)
@@ -827,8 +924,8 @@ class BluetoothCoinTransfer(private val context: Context) {
                 // Store callback for ACK/NACK
                 pendingAcks[messageId] = onAck
                 
-                outputStream?.write("$message$MESSAGE_DELIMITER".toByteArray(Charsets.UTF_8))
-                outputStream?.flush()
+                stream.write("$message$MESSAGE_DELIMITER".toByteArray(Charsets.UTF_8))
+                stream.flush()
                 Log.d(TAG, "Sent coin message with ID: $messageId")
             } catch (e: IOException) {
                 Log.e(TAG, "Error sending coin message", e)
@@ -1022,7 +1119,7 @@ class BluetoothCoinTransfer(private val context: Context) {
         }
         
         try {
-            context.registerReceiver(bluetoothStateReceiver, filter)
+            ContextCompat.registerReceiver(context, bluetoothStateReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
             Log.d(TAG, "Bluetooth state receiver registered")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to register Bluetooth state receiver", e)

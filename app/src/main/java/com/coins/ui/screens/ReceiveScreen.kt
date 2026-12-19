@@ -1,5 +1,6 @@
 package com.coins.ui.screens
 
+import android.app.Activity
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -50,12 +51,18 @@ fun ReceiveScreen(
     var selectedDevice by rememberSaveable { mutableStateOf<BluetoothDevice?>(null) }
     var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var successMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var isReceiving by rememberSaveable { mutableStateOf(false) }
+    var receiveAfterPermissions by rememberSaveable { mutableStateOf(false) }
 
     val fullName = remember { PreferencesHelper.getFullName(context) }
     var gpsCoordinate by rememberSaveable { mutableStateOf("") }
 
     // Bluetooth transfer instance
     val bluetoothTransfer = remember { BluetoothCoinTransfer.create(context) }
+
+    DisposableEffect(bluetoothTransfer) {
+        onDispose { bluetoothTransfer.stop() }
+    }
 
     // Collect flows
     LaunchedEffect(Unit) {
@@ -75,9 +82,10 @@ fun ReceiveScreen(
     fun startBluetoothScan() {
         isScanning = true
         discoveredDevices = emptyList()
+        receiveAfterPermissions = false
 
         // Use the new Bluetooth API
-        if (bluetoothTransfer.hasBluetoothPermissions()) {
+        if (bluetoothTransfer.hasDiscoveryPermissions()) {
             if (bluetoothTransfer.isBluetoothEnabled()) {
                 // Start BLE scanning
                 bluetoothTransfer.startDiscovery(
@@ -102,14 +110,62 @@ fun ReceiveScreen(
         }
     }
 
+    fun startReceivingServer() {
+        isReceiving = true
+        isScanning = false
+        bluetoothTransfer.stopDiscovery()
+        successMessage = "Waiting for the other phone to connect..."
+        bluetoothTransfer.startServer(
+            onCoinReceived = { coin ->
+                if (coin.isWithin25Km(gpsCoordinate)) {
+                    successMessage = "Received coin: ${coin.generateCoinId()}"
+                } else {
+                    errorMessage = "Coin rejected: Not in your geographical zone"
+                }
+            },
+            onError = { error ->
+                isReceiving = false
+                errorMessage = error
+            }
+        )
+    }
+
+    fun discoverableIntent() = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+        putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+    }
+
+    val discoverableLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_CANCELED) {
+            errorMessage = "Discoverability was denied; paired phones can still connect"
+        }
+        startReceivingServer()
+    }
+
     // Bluetooth permissions
     val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        if (permissions.values.any { it }) {
-            startBluetoothScan()
-        } else {
-            errorMessage = "Bluetooth permissions required to scan for devices"
+        when {
+            !permissions.all { it.value } -> {
+                receiveAfterPermissions = false
+                isScanning = false
+                errorMessage = "Bluetooth permissions were denied"
+            }
+            receiveAfterPermissions -> {
+                receiveAfterPermissions = false
+                if (bluetoothTransfer.hasConnectionPermissions()) {
+                    discoverableLauncher.launch(discoverableIntent())
+                } else {
+                    errorMessage = "Bluetooth connection permission is required"
+                }
+            }
+            bluetoothTransfer.hasDiscoveryPermissions() -> startBluetoothScan()
+            else -> {
+                isScanning = false
+                errorMessage = "Bluetooth and location permissions are required to scan for devices"
+            }
         }
     }
 
@@ -125,16 +181,17 @@ fun ReceiveScreen(
     }
 
     fun checkAndRequestPermissions() {
-        // Use the new Bluetooth API
+        receiveAfterPermissions = false
         if (!bluetoothTransfer.isBluetoothAvailable()) {
             errorMessage = "Bluetooth not supported on this device"
             return
         }
 
         if (!bluetoothTransfer.isBluetoothEnabled()) {
-            // Request to enable Bluetooth
             val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            ) {
                 context.startActivity(enableBtIntent)
             } else {
                 errorMessage = "Bluetooth permission required to enable Bluetooth"
@@ -142,25 +199,48 @@ fun ReceiveScreen(
             return
         }
 
-        // Check and request Bluetooth permissions
-        if (bluetoothTransfer.hasBluetoothPermissions()) {
+        val missingPermissions = bluetoothTransfer.getDiscoveryPermissionsToRequest()
+        if (missingPermissions.isEmpty() && bluetoothTransfer.hasDiscoveryPermissions()) {
             startBluetoothScan()
+        } else if (missingPermissions.isEmpty()) {
+            errorMessage = "Bluetooth permissions are required to scan for devices"
         } else {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                bluetoothPermissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.BLUETOOTH_SCAN,
-                        Manifest.permission.BLUETOOTH_CONNECT,
-                        Manifest.permission.ACCESS_FINE_LOCATION
-                    )
-                )
-            } else {
-                // For older Android versions, we need location permission
-                bluetoothPermissionLauncher.launch(
-                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-                )
-            }
+            bluetoothPermissionLauncher.launch(missingPermissions.toTypedArray())
         }
+    }
+
+    fun requestReceiving() {
+        if (gpsCoordinate.isEmpty()) {
+            errorMessage = "Please wait for location to be fetched"
+            return
+        }
+        if (!bluetoothTransfer.isBluetoothAvailable()) {
+            errorMessage = "Bluetooth not supported on this device"
+            return
+        }
+        if (!bluetoothTransfer.isBluetoothEnabled()) {
+            val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            ) {
+                context.startActivity(enableBtIntent)
+            } else {
+                errorMessage = "Bluetooth permission required to enable Bluetooth"
+            }
+            return
+        }
+
+        val missingPermissions = bluetoothTransfer.getConnectionPermissionsToRequest()
+        if (missingPermissions.isNotEmpty()) {
+            receiveAfterPermissions = true
+            bluetoothPermissionLauncher.launch(missingPermissions.toTypedArray())
+            return
+        }
+        if (!bluetoothTransfer.hasConnectionPermissions()) {
+            errorMessage = "Bluetooth connection permission is required"
+            return
+        }
+        discoverableLauncher.launch(discoverableIntent())
     }
 
     fun fetchDeviceLocation() {
@@ -462,38 +542,17 @@ fun ReceiveScreen(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Receive button - Start server to receive coins
                 Button(
-                    onClick = {
-                        if (gpsCoordinate.isEmpty()) {
-                            errorMessage = "Please wait for location to be fetched"
-                            return@Button
-                        }
-
-                        // Start Bluetooth server to receive coins
-                        bluetoothTransfer.startServer(
-                            onCoinReceived = { coin ->
-                                // Validate the coin's geographical zone
-                                if (coin.isWithin25Km(gpsCoordinate)) {
-                                    // Coin is valid, add it to the wallet
-                                    // In a real implementation, you would update the ViewModel
-                                    successMessage = "Received coin: ${coin.generateCoinId()}"
-                                } else {
-                                    errorMessage = "Coin rejected: Not in your geographical zone"
-                                }
-                            },
-                            onError = { error ->
-                                errorMessage = "Server error: $error"
-                            }
-                        )
-
-                        successMessage = "Server started. Waiting for coins..."
-                    },
+                    onClick = { requestReceiving() },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = gpsCoordinate.isNotEmpty(),
+                    enabled = gpsCoordinate.isNotEmpty() && !isReceiving,
                 ) {
-                    Text("Start Receiving")
+                    Text(if (isReceiving) "Receiving Active" else "Start Receiving")
                 }
+                Text(
+                    text = "Allow discoverability, then open Send Coins on the other phone and scan for this device. Accept any Bluetooth pairing request.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         },
     )
