@@ -43,6 +43,7 @@ fun HomeScreen(
     var coinCountInput by rememberSaveable { mutableStateOf("") }
     var gpsCoordinateInput by rememberSaveable { mutableStateOf("") }
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     
     // Collect flows
     LaunchedEffect(Unit) {
@@ -169,7 +170,7 @@ fun HomeScreen(
                     ) {
                         items(coins) { coin ->
                             Text(
-                                text = "Coin: €${coin.amountCents / 100} (ID: ${coin.generateCoinId()})",
+                                text = "Coin: €${coin.amountCents / 100} (ID: ${coin.coinId})",
                                 modifier = Modifier.padding(vertical = 4.dp),
                             )
                         }
@@ -210,7 +211,7 @@ fun HomeScreen(
                     OutlinedTextField(
                         value = coinCountInput,
                         onValueChange = { coinCountInput = it },
-                        label = { Text("Number of €1 coins (max 25)") },
+                        label = { Text("Number of €1 coins (max 50)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth(),
@@ -221,16 +222,17 @@ fun HomeScreen(
                 TextButton(
                     onClick = {
                         val count = coinCountInput.trim().toIntOrNull() ?: 0
-                        val success = viewModel.generateCoins(
-                            count = count,
-                            fullName = fullName,
-                            gpsCoordinate = gpsCoordinateInput.trim(),
-                            userId = fullName
-                        )
-                        if (success) {
-                            showDialog = false
-                            gpsCoordinateInput = ""
-                            coinCountInput = ""
+                        scope.launch {
+                            val success = viewModel.generateCoins(
+                                count = count,
+                                fullName = fullName,
+                                gpsCoordinate = gpsCoordinateInput.trim(),
+                            )
+                            if (success) {
+                                showDialog = false
+                                gpsCoordinateInput = ""
+                                coinCountInput = ""
+                            }
                         }
                     },
                 ) {

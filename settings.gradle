@@ -18,3 +18,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "Coins"
 include ':app'
+include ':core'
+include ':server'

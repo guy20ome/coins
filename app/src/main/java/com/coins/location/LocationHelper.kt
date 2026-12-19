@@ -28,7 +28,7 @@ object LocationHelper {
     @SuppressLint("MissingPermission")
     fun getCurrentLocation(context: Context, onLocationReceived: (String) -> Unit) {
         if (!hasLocationPermission(context)) {
-            onLocationReceived("0.0,0.0")
+            onLocationReceived("")
             return
         }
 
@@ -69,7 +69,7 @@ object LocationHelper {
     private fun getLocationFromSystemManager(context: Context): String {
         try {
             val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                ?: return "0.0,0.0"
+                ?: return ""
             val providers = locationManager.getProviders(true)
             var bestLocation: Location? = null
             for (provider in providers) {
@@ -84,7 +84,7 @@ object LocationHelper {
         } catch (_: Exception) {
             // ignore
         }
-        return "0.0,0.0"
+        return ""
     }
 
     private fun formatCoord(value: Double): String {

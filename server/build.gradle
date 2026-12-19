@@ -1,0 +1,18 @@
+plugins {
+    alias(libs.plugins.kotlin.jvm)
+    id 'application'
+}
+
+kotlin {
+    jvmToolchain(17)
+}
+
+application {
+    mainClass = "com.coins.server.MainKt"
+}
+
+dependencies {
+    implementation(project(":core"))
+    implementation(libs.kotlin.stdlib)
+    testImplementation(libs.junit)
+}

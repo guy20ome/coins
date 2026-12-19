@@ -30,6 +30,8 @@ class CoinSerializer {
             append(",\"timestamp\":${coin.timestamp}")
             append(",\"receiverId\":${jsonString(coin.receiverId)}")
             append(",\"status\":${jsonString(coin.status.name)}")
+            append(",\"tokenBundle\":${jsonString(coin.tokenBundle)}")
+            append(",\"redemptionReceipt\":${jsonString(coin.redemptionReceipt)}")
             append("}")
         }
     }
@@ -43,9 +45,10 @@ class CoinSerializer {
     fun deserialize(json: String): Coin? {
         return try {
             val map = parseJsonObject(json) ?: return null
+            val coinId = map["coinId"]?.takeIf { it.isNotBlank() } ?: return null
 
             Coin(
-                coinId = map["coinId"] ?: "",
+                coinId = coinId,
                 amountCents = map["amountCents"]?.toIntOrNull() ?: 100,
                 giverId = map["giverId"] ?: "",
                 ownerId = map["ownerId"],
@@ -60,7 +63,9 @@ class CoinSerializer {
                     CoinStatus.valueOf(map["status"] ?: "GENERATED")
                 } catch (_: IllegalArgumentException) {
                     CoinStatus.GENERATED
-                }
+                },
+                tokenBundle = map["tokenBundle"] ?: "",
+                redemptionReceipt = map["redemptionReceipt"] ?: "",
             )
         } catch (e: Exception) {
             null

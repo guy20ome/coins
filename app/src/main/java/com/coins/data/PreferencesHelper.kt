@@ -9,6 +9,7 @@ object PreferencesHelper {
     private const val KEY_IS_REGISTERED = "isRegistered"
     private const val KEY_FULL_NAME = "fullName"
     private const val KEY_EMAIL = "email"
+    private const val KEY_REDEMPTION_ENDPOINT = "redemptionEndpoint"
 
     private fun getPreferences(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -36,5 +37,13 @@ object PreferencesHelper {
 
     fun getEmail(context: Context): String {
         return getPreferences(context).getString(KEY_EMAIL, "") ?: ""
+    }
+
+    fun setRedemptionEndpoint(context: Context, endpoint: String) {
+        getPreferences(context).edit { putString(KEY_REDEMPTION_ENDPOINT, endpoint) }
+    }
+
+    fun getRedemptionEndpoint(context: Context): String {
+        return getPreferences(context).getString(KEY_REDEMPTION_ENDPOINT, "") ?: ""
     }
 }

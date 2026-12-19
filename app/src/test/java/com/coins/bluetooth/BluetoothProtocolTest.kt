@@ -21,6 +21,7 @@ class BluetoothProtocolTest {
     @Test
     fun testMessageTypeConstants() {
         assertEquals("HANDSHAKE", MESSAGE_TYPE_HANDSHAKE)
+        assertEquals("HANDSHAKE_CHALLENGE", MESSAGE_TYPE_HANDSHAKE_CHALLENGE)
         assertEquals("HANDSHAKE_RESPONSE", MESSAGE_TYPE_HANDSHAKE_RESPONSE)
         assertEquals("ACK", MESSAGE_TYPE_ACK)
         assertEquals("NACK", MESSAGE_TYPE_NACK)
@@ -171,6 +172,29 @@ class BluetoothProtocolTest {
         val serialized = transfer.serializeProtocolMessage(message)
 
         assertEquals("HANDSHAKE_RESPONSE:1.0", serialized)
+    }
+
+    @Test
+    fun testHandshakeChallengeRoundTrip() {
+        val message = ProtocolMessage.HandshakeChallenge("server-nonce")
+        val serialized = transfer.serializeProtocolMessage(message)
+
+        assertEquals("HANDSHAKE_CHALLENGE:server-nonce", serialized)
+        assertEquals(message, transfer.parseProtocolMessage(serialized))
+    }
+
+    @Test
+    fun testSignedHandshakeNonceRoundTrip() {
+        val message = ProtocolMessage.Handshake(
+            holderId = "holder",
+            publicKey = "public-key",
+            signature = "signature",
+            nonce = "client-nonce",
+            challenge = "server-nonce",
+        )
+        val serialized = transfer.serializeProtocolMessage(message)
+
+        assertEquals(message, transfer.parseProtocolMessage(serialized))
     }
 
     @Test

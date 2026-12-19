@@ -121,6 +121,49 @@ class BluetoothCoinTransferTest {
         }
     }
 
+    @Test
+    fun testConnectionPermissionsOnAndroid12OnlyRequireConnect() {
+        mockkStatic(ContextCompat::class)
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH_CONNECT)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH_SCAN)
+        } returns android.content.pm.PackageManager.PERMISSION_DENIED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.ACCESS_FINE_LOCATION)
+        } returns android.content.pm.PackageManager.PERMISSION_DENIED
+
+        assertTrue(bluetoothTransfer.hasConnectionPermissions(31))
+        assertTrue(bluetoothTransfer.getConnectionPermissionsToRequest(31).isEmpty())
+    }
+
+    @Test
+    fun testDiscoveryPermissionsOnAndroid10RequireFineLocation() {
+        mockkStatic(ContextCompat::class)
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.BLUETOOTH_ADMIN)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.ACCESS_FINE_LOCATION)
+        } returns android.content.pm.PackageManager.PERMISSION_DENIED
+
+        assertFalse(bluetoothTransfer.hasDiscoveryPermissions(30))
+        assertEquals(
+            listOf(android.Manifest.permission.ACCESS_FINE_LOCATION),
+            bluetoothTransfer.getDiscoveryPermissionsToRequest(30)
+        )
+
+        every {
+            ContextCompat.checkSelfPermission(mockContext, android.Manifest.permission.ACCESS_FINE_LOCATION)
+        } returns android.content.pm.PackageManager.PERMISSION_GRANTED
+
+        assertTrue(bluetoothTransfer.hasDiscoveryPermissions(30))
+    }
+
     // ============================================
     // Coin Serialization Tests
     // ============================================
@@ -308,12 +351,13 @@ class BluetoothCoinTransferTest {
 
     @Test
     fun testParseProtocolMessageForMalformedMessageReturnsNull() {
-        val message = "HANDSHAKE" // Missing app name
+        mockkStatic(android.util.Log::class)
+        every { android.util.Log.e(any(), any()) } returns 0
+        every { android.util.Log.e(any(), any(), any()) } returns 0
+        val message = "HANDSHAKE"
         val parsed = bluetoothTransfer.parseProtocolMessage(message)
 
-        // This might still parse, but let's check
-        // In our implementation, it should handle this gracefully
-        assertNotNull("Should parse even with minimal data", parsed)
+        assertNull("Malformed handshake should be rejected", parsed)
     }
 
     // ============================================
@@ -410,7 +454,7 @@ class BluetoothCoinTransferTest {
         if (coin != null) {
             // Try to transfer to London (should fail - too far)
             val result = bluetoothTransfer.transferCoin(
-                senderWallet, receiverWallet, coin.generateCoinId(), parisGps, londonGps
+                senderWallet, receiverWallet, coin.coinId, parisGps, londonGps
             )
 
             assertFalse("Transfer should fail when receiver is too far", result)
@@ -430,7 +474,7 @@ class BluetoothCoinTransferTest {
         if (coin != null) {
             // Transfer to nearby receiver (same location)
             val result = bluetoothTransfer.transferCoin(
-                senderWallet, receiverWallet, coin.generateCoinId(), gps, gps
+                senderWallet, receiverWallet, coin.coinId, gps, gps
             )
 
             assertTrue("Transfer should succeed for valid coin and location", result)

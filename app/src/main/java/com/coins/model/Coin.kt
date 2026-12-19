@@ -25,29 +25,16 @@ data class Coin(
     val timestamp: Long = System.currentTimeMillis(),
     var receiverId: String? = null,
     var status: CoinStatus = CoinStatus.GENERATED,
+    val tokenBundle: String = "",
+    val redemptionReceipt: String = "",
 ) {
 
-    /**
-     * Generates a unique coin ID in a readable format.
-     * Format: <fullName>_<gpsCoordinate>_<YYYYMMDDHHMMSS>_<giverId>_<receiverId>
-     */
-    fun generateCoinId(): String {
-        val formattedTimestamp = formatTimestamp(timestamp)
-        return if (fullName.isNotEmpty()) {
-            "${fullName}_${gpsCoordinate}_${formattedTimestamp}_${giverId}_${receiverId ?: ""}"
-        } else {
-            coinId
-        }
+    init {
+        require(coinId.isNotBlank()) { "coinId must not be blank" }
     }
 
-    /**
-     * Formats timestamp to YYYYMMDDHHMMSS format
-     */
-    private fun formatTimestamp(timestamp: Long): String {
-        val date = java.util.Date(timestamp)
-        val format = java.text.SimpleDateFormat("yyyyMMddHHmmss", java.util.Locale.getDefault())
-        return format.format(date)
-    }
+    @Deprecated("Use coinId", ReplaceWith("coinId"))
+    fun generateCoinId(): String = coinId
 
     /**
      * Validates if the receiver's GPS location is within 25 km of the coin's GPS location.

@@ -24,12 +24,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.coins.bluetooth.BluetoothCoinTransfer
+import com.coins.bluetooth.BluetoothState
 import com.coins.bluetooth.TransferResult
 import com.coins.data.PreferencesHelper
 import com.coins.location.LocationHelper
 import com.coins.model.Coin
 import com.coins.ui.theme.CoinsPrimary
 import com.coins.viewmodel.CoinsViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -48,6 +50,7 @@ fun SendScreen(
     var availableCoins by rememberSaveable { mutableStateOf<List<Coin>>(emptyList()) }
     var selectedCoinIds by rememberSaveable { mutableStateOf(setOf<String>()) }
     var isScanning by rememberSaveable { mutableStateOf(false) }
+    var isConnecting by rememberSaveable { mutableStateOf(false) }
     var discoveredDevices by rememberSaveable { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
     var selectedDevice by rememberSaveable { mutableStateOf<BluetoothDevice?>(null) }
     var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
@@ -58,6 +61,10 @@ fun SendScreen(
     
     // Bluetooth transfer instance
     val bluetoothTransfer = remember { BluetoothCoinTransfer.create(context) }
+
+    DisposableEffect(bluetoothTransfer) {
+        onDispose { bluetoothTransfer.stop() }
+    }
     
     // Collect flows
     LaunchedEffect(Unit) {
@@ -71,15 +78,23 @@ fun SendScreen(
             balance = balanceValue
         }
     }
+
+    LaunchedEffect(bluetoothTransfer) {
+        bluetoothTransfer.state.collectLatest { state ->
+            isScanning = state is BluetoothState.Scanning
+            if (state is BluetoothState.Connecting) isConnecting = true
+        }
+    }
     
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     
     fun startBluetoothScan() {
         isScanning = true
         discoveredDevices = emptyList()
         
         // Use the new Bluetooth API
-        if (bluetoothTransfer.hasBluetoothPermissions()) {
+        if (bluetoothTransfer.hasDiscoveryPermissions()) {
             if (bluetoothTransfer.isBluetoothEnabled()) {
                 // Start BLE scanning
                 bluetoothTransfer.startDiscovery(
@@ -108,10 +123,11 @@ fun SendScreen(
     val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        if (permissions.values.any { it }) {
+        if (permissions.all { it.value } && bluetoothTransfer.hasDiscoveryPermissions()) {
             startBluetoothScan()
         } else {
-            errorMessage = "Bluetooth permissions required to scan for devices"
+            errorMessage = "Bluetooth and location permissions are required to scan for devices"
+            isScanning = false
         }
     }
     
@@ -127,41 +143,30 @@ fun SendScreen(
     }
     
     fun checkAndRequestPermissions() {
-        // Use the new Bluetooth API
         if (!bluetoothTransfer.isBluetoothAvailable()) {
             errorMessage = "Bluetooth not supported on this device"
             return
         }
-        
+
         if (!bluetoothTransfer.isBluetoothEnabled()) {
-            // Request to enable Bluetooth
             val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            ) {
                 context.startActivity(enableBtIntent)
             } else {
                 errorMessage = "Bluetooth permission required to enable Bluetooth"
             }
             return
         }
-        
-        // Check and request Bluetooth permissions
-        if (bluetoothTransfer.hasBluetoothPermissions()) {
+
+        val missingPermissions = bluetoothTransfer.getDiscoveryPermissionsToRequest()
+        if (missingPermissions.isEmpty() && bluetoothTransfer.hasDiscoveryPermissions()) {
             startBluetoothScan()
+        } else if (missingPermissions.isEmpty()) {
+            errorMessage = "Bluetooth permissions are required to scan for devices"
         } else {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                bluetoothPermissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.BLUETOOTH_SCAN,
-                        Manifest.permission.BLUETOOTH_CONNECT,
-                        Manifest.permission.ACCESS_FINE_LOCATION
-                    )
-                )
-            } else {
-                // For older Android versions, we need location permission
-                bluetoothPermissionLauncher.launch(
-                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-                )
-            }
+            bluetoothPermissionLauncher.launch(missingPermissions.toTypedArray())
         }
     }
     
@@ -182,8 +187,8 @@ fun SendScreen(
     
     // Filter coins that can be sent (not destroyed, owned by current user)
     LaunchedEffect(coins) {
-        availableCoins = coins.filter { 
-            !it.isDestroyed && (it.ownerId == fullName || it.giverId == fullName)
+        availableCoins = coins.filter {
+            !it.isDestroyed && it.ownerId == viewModel.holderId && it.tokenBundle.isNotBlank()
         }
     }
     
@@ -324,7 +329,7 @@ fun SendScreen(
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Column {
                                                 Text(
-                                                    text = "Coin ID: ${coin.generateCoinId().take(30)}${if (coin.generateCoinId().length > 30) "..." else ""}",
+                                                    text = "Coin ID: ${coin.coinId.take(30)}${if (coin.coinId.length > 30) "..." else ""}",
                                                     style = MaterialTheme.typography.bodyMedium,
                                                 )
                                                 Text(
@@ -434,6 +439,10 @@ fun SendScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Scan for Devices")
                         }
+                        Text(
+                            text = "On the other phone, open Receive Coins and tap Start Receiving. Accept any Bluetooth pairing request.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
                 
@@ -484,39 +493,77 @@ fun SendScreen(
                         }
                         
                         // Connect to the selected device and send coins
+                        isConnecting = true
                         bluetoothTransfer.connectToDevice(
                             device = selectedDevice!!,
                             onConnected = {
-                                // Connection established, now send each selected coin
-                                selectedCoinIds.forEach { coinId ->
-                                    val coin = coins.find { it.coinId == coinId || it.generateCoinId() == coinId }
-                                    coin?.let { targetCoin ->
-                                        bluetoothTransfer.sendCoin(
-                                            coin = targetCoin,
-                                            onSuccess = {
-                                                // Update UI on success
-                                                successMessage = "Successfully sent coin to ${selectedDevice?.name ?: "device"}"
-                                            },
-                                            onError = { error ->
-                                                errorMessage = "Failed to send coin: $error"
-                                            }
-                                        )
+                                scope.launch {
+                                    val remote = bluetoothTransfer.remoteHolder
+                                    if (remote == null) {
+                                        errorMessage = "The receiver identity could not be verified"
+                                        isConnecting = false
+                                        bluetoothTransfer.disconnect()
+                                        return@launch
                                     }
+                                    val ids = selectedCoinIds.toList()
+                                    var failed = false
+                                    ids.forEach { coinId ->
+                                        val coin = coins.find { it.coinId == coinId }
+                                        if (coin == null) {
+                                            failed = true
+                                            errorMessage = "Coin not found"
+                                            return@forEach
+                                        }
+                                        val prepared = viewModel.prepareTransfer(
+                                            coinId = coin.coinId,
+                                            receiverId = remote.id,
+                                            receiverPublicKey = remote.publicKey,
+                                            senderGps = gpsCoordinate,
+                                        )
+                                        if (prepared == null) {
+                                            failed = true
+                                            errorMessage = viewModel.error.value
+                                                ?: "Failed to prepare transfer"
+                                            return@forEach
+                                        }
+                                        val result = CompletableDeferred<String?>()
+                                        bluetoothTransfer.sendCoin(
+                                            coin = prepared,
+                                            onSuccess = { result.complete(null) },
+                                            onError = { error -> result.complete(error) },
+                                        )
+                                        val sendError = result.await()
+                                        if (sendError != null) {
+                                            failed = true
+                                            errorMessage = "Failed to send coin: $sendError"
+                                        } else {
+                                            val saved = viewModel.completeTransfer(prepared)
+                                            if (!saved) {
+                                                failed = true
+                                                errorMessage = viewModel.error.value
+                                                    ?: "Failed to save sent coin"
+                                            }
+                                        }
+                                    }
+                                    selectedCoinIds = emptySet()
+                                    selectedDevice = null
+                                    isConnecting = false
+                                    bluetoothTransfer.disconnect()
+                                    if (!failed) successMessage = "Transfer complete"
                                 }
-                                
-                                // Clear selection
-                                selectedCoinIds = emptySet()
-                                selectedDevice = null
                             },
                             onError = { error ->
-                                errorMessage = "Failed to connect: $error"
+                                scope.launch {
+                                    isConnecting = false
+                                    errorMessage = "Failed to connect: $error"
+                                }
                             }
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = selectedCoinIds.isNotEmpty() && selectedDevice != null && gpsCoordinate.isNotEmpty(),
+                    enabled = selectedCoinIds.isNotEmpty() && selectedDevice != null && gpsCoordinate.isNotEmpty() && !isConnecting,
                 ) {
-                    Text("Send Selected Coins")
+                    Text(if (isConnecting) "Connecting..." else "Send Selected Coins")
                 }
             }
         },

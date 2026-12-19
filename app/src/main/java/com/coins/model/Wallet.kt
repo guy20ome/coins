@@ -1,7 +1,9 @@
 package com.coins.model
 
+import com.coins.core.WalletPolicy
+
 /**
- * Manages a user's wallet of coins, ensuring the total value does not exceed 25€.
+ * Manages a user's wallet of coins, ensuring the total value does not exceed 50 coins.
  *
  * @param userId The unique identifier of the user.
  * @param fullName The full name of the user.
@@ -9,7 +11,7 @@ package com.coins.model
 data class Wallet(
     val userId: String,
     val fullName: String,
-    private val maxCoinsValue: Int = 25,
+    private val maxCoinsValue: Int = WalletPolicy.MAX_COINS_PER_PHONE,
 ) {
     private val generatedCoins = mutableListOf<Coin>()
     private val sentCoins = mutableListOf<Coin>()
@@ -24,7 +26,7 @@ data class Wallet(
      */
     fun generateCoin(gpsCoordinate: String, timestamp: Long): Coin? {
         val currentValue = calculateCurrentValue()
-        if (currentValue >= maxCoinsValue) {
+        if (currentValue >= maxCoinsValue || !WalletPolicy.canAccept(currentValue, 1)) {
             return null // Wallet is full
         }
 
@@ -69,6 +71,15 @@ data class Wallet(
     fun receiveCoin(coin: Coin, receiverGps: String): Boolean {
         if (!coin.isWithin25Km(receiverGps)) {
             return false // Receiver is not in the valid zone
+        }
+
+        if ((generatedCoins + sentCoins + destroyedCoins).any { it.coinId == coin.coinId }) {
+            return false
+        }
+        if (calculateCurrentValue() >= maxCoinsValue ||
+            !WalletPolicy.canAccept(calculateCurrentValue(), 1)
+        ) {
+            return false
         }
 
         generatedCoins.add(coin)
@@ -118,8 +129,8 @@ data class Wallet(
      * @return The coin if found, null otherwise.
      */
     private fun findCoinById(coinId: String): Coin? {
-        return generatedCoins.find { it.generateCoinId() == coinId } ?:
-               sentCoins.find { it.generateCoinId() == coinId }
+        return generatedCoins.find { it.coinId == coinId } ?:
+               sentCoins.find { it.coinId == coinId }
     }
 
     /**

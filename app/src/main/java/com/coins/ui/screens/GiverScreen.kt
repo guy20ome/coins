@@ -20,6 +20,7 @@ import com.coins.location.LocationHelper
 import com.coins.ui.theme.CoinsPrimary
 import com.coins.viewmodel.CoinsViewModel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -33,6 +34,7 @@ fun GiverScreen(
     var coinCountInput by rememberSaveable { mutableStateOf("") }
     var gpsCoordinateInput by rememberSaveable { mutableStateOf("") }
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     
     // Collect balance
     LaunchedEffect(Unit) {
@@ -128,15 +130,16 @@ fun GiverScreen(
                 Button(
                     onClick = {
                         val count = coinCountInput.trim().toIntOrNull() ?: 0
-                        val success = viewModel.generateCoins(
-                            count = count,
-                            fullName = fullName,
-                            gpsCoordinate = gpsCoordinateInput.trim(),
-                            userId = fullName
-                        )
-                        if (success) {
-                            coinCountInput = ""
-                            gpsCoordinateInput = ""
+                        scope.launch {
+                            val success = viewModel.generateCoins(
+                                count = count,
+                                fullName = fullName,
+                                gpsCoordinate = gpsCoordinateInput.trim(),
+                            )
+                            if (success) {
+                                coinCountInput = ""
+                                gpsCoordinateInput = ""
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),

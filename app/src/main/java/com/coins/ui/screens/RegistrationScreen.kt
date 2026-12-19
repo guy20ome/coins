@@ -22,10 +22,11 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 fun RegistrationScreen(
-    onRegistrationComplete: (String, String) -> Unit,
+    onRegistrationComplete: (String, String, String) -> Unit,
 ) {
     val name = remember { mutableStateOf(TextFieldValue()) }
     val email = remember { mutableStateOf(TextFieldValue()) }
+    val redemptionEndpoint = remember { mutableStateOf(TextFieldValue()) }
 
     Column(
         modifier = Modifier
@@ -52,13 +53,25 @@ fun RegistrationScreen(
             label = { Text("Email") },
             modifier = Modifier.fillMaxWidth(),
         )
+        OutlinedTextField(
+            value = redemptionEndpoint.value,
+            onValueChange = { redemptionEndpoint.value = it },
+            label = { Text("Redemption URL") },
+            modifier = Modifier.fillMaxWidth(),
+        )
         Spacer(modifier = Modifier.height(16.dp))
 
         Button(
             onClick = {
-                // Save registration data and proceed
-                onRegistrationComplete(name.value.text, email.value.text)
+                onRegistrationComplete(
+                    name.value.text.trim(),
+                    email.value.text.trim(),
+                    redemptionEndpoint.value.text.trim(),
+                )
             },
+            enabled = name.value.text.isNotBlank() &&
+                email.value.text.isNotBlank() &&
+                redemptionEndpoint.value.text.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("Register")
