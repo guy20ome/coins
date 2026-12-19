@@ -25,6 +25,8 @@ data class Coin(
     val timestamp: Long = System.currentTimeMillis(),
     var receiverId: String? = null,
     var status: CoinStatus = CoinStatus.GENERATED,
+    val tokenBundle: String = "",
+    val redemptionReceipt: String = "",
 ) {
 
     init {

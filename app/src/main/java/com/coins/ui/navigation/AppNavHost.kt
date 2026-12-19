@@ -50,10 +50,11 @@ fun AppNavHost(navController: NavHostController, appContext: android.content.Con
         }
         composable("registration") {
             RegistrationScreen(
-                onRegistrationComplete = { fullName, email ->
+                onRegistrationComplete = { fullName, email, redemptionEndpoint ->
                     PreferencesHelper.setRegistered(appContext, true)
                     PreferencesHelper.setFullName(appContext, fullName)
                     PreferencesHelper.setEmail(appContext, email)
+                    PreferencesHelper.setRedemptionEndpoint(appContext, redemptionEndpoint)
                     navController.navigate("home") {
                         popUpTo("registration") { inclusive = true }
                     }
@@ -63,6 +64,7 @@ fun AppNavHost(navController: NavHostController, appContext: android.content.Con
         composable("settings") {
             com.coins.ui.screens.SettingsScreen(
                 navController = navController,
+                viewModel = coinsViewModel,
             )
         }
     }

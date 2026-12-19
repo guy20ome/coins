@@ -351,12 +351,13 @@ class BluetoothCoinTransferTest {
 
     @Test
     fun testParseProtocolMessageForMalformedMessageReturnsNull() {
-        val message = "HANDSHAKE" // Missing app name
+        mockkStatic(android.util.Log::class)
+        every { android.util.Log.e(any(), any()) } returns 0
+        every { android.util.Log.e(any(), any(), any()) } returns 0
+        val message = "HANDSHAKE"
         val parsed = bluetoothTransfer.parseProtocolMessage(message)
 
-        // This might still parse, but let's check
-        // In our implementation, it should handle this gracefully
-        assertNotNull("Should parse even with minimal data", parsed)
+        assertNull("Malformed handshake should be rejected", parsed)
     }
 
     // ============================================

@@ -99,6 +99,9 @@ interface CoinDao {
      */
     @Query("SELECT * FROM coins WHERE isDestroyed = 0 ORDER BY timestamp DESC")
     fun getNonDestroyed(): Flow<List<Coin>>
+
+    @Query("SELECT * FROM coins WHERE isDestroyed = 0 AND ownerId = :ownerId ORDER BY timestamp DESC")
+    fun getNonDestroyedByOwner(ownerId: String): Flow<List<Coin>>
     
     /**
      * Get destroyed coins.
@@ -125,6 +128,9 @@ interface CoinDao {
         WHERE isDestroyed = 0 AND giverId = :giverId
     """)
     suspend fun getActiveCoinCountByGiver(giverId: String): Int
+
+    @Query("SELECT COUNT(*) FROM coins WHERE isDestroyed = 0 AND ownerId = :ownerId")
+    suspend fun getActiveCoinCountByOwner(ownerId: String): Int
     
     /**
      * Get the total value (in cents) of non-destroyed coins for a giver.

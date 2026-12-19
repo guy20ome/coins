@@ -1,6 +1,9 @@
 package com.coins.data.repository
 
 import android.content.Context
+import androidx.room.withTransaction
+import com.coins.core.TokenCodec
+import com.coins.core.WalletPolicy
 import com.coins.data.dao.CoinDao
 import com.coins.data.database.AppDatabase
 import com.coins.model.Coin
@@ -19,8 +22,9 @@ import kotlinx.coroutines.launch
  * Provides reactive data access and business logic for coin operations.
  */
 class CoinRepository private constructor(
-    private val coinDao: CoinDao
+    private val database: AppDatabase
 ) {
+    private val coinDao = database.coinDao()
     
     // Use SupervisorJob so that one failing operation doesn't cancel others
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -37,6 +41,12 @@ class CoinRepository private constructor(
      */
     val balanceEuros: Flow<Int> = coinDao.getNonDestroyed().map { coins ->
         coins.sumOf { it.amountCents } / 100 // Convert cents to euros
+    }
+
+    fun balanceForOwner(ownerId: String): Flow<Int> {
+        return coinDao.getNonDestroyedByOwner(ownerId).map { coins ->
+            coins.sumOf { it.amountCents } / 100
+        }
     }
     
     /**
@@ -66,6 +76,77 @@ class CoinRepository private constructor(
      */
     suspend fun getActiveValueByGiver(giverId: String): Int {
         return coinDao.getActiveValueByGiver(giverId)
+    }
+
+    suspend fun issueCoins(coins: List<Coin>, ownerId: String): Boolean {
+        return try {
+            database.withTransaction {
+                val currentCount = coinDao.getActiveCoinCountByOwner(ownerId)
+                if (!WalletPolicy.canAccept(currentCount, coins.size)) {
+                    false
+                } else {
+                    coinDao.insertAll(coins)
+                    true
+                }
+            }
+        } catch (e: Exception) {
+            _error.value = "Failed to issue coins: ${e.message}"
+            false
+        }
+    }
+
+    suspend fun receiveCoin(coin: Coin, ownerId: String): Boolean {
+        return try {
+            database.withTransaction {
+                val existing = coinDao.getById(coin.coinId)
+                if (existing == null) {
+                    val currentCount = coinDao.getActiveCoinCountByOwner(ownerId)
+                    if (!WalletPolicy.canAccept(currentCount, 1)) {
+                        false
+                    } else {
+                        coinDao.insert(coin)
+                        true
+                    }
+                } else if (existing.isDestroyed || coin.isDestroyed || coin.ownerId != ownerId) {
+                    false
+                } else if (existing.tokenBundle == coin.tokenBundle && existing.ownerId == ownerId) {
+                    true
+                } else {
+                    val extended = isStrictExtension(existing.tokenBundle, coin.tokenBundle)
+                    val replacesCurrentCoin = existing.ownerId == ownerId
+                    val currentCount = coinDao.getActiveCoinCountByOwner(ownerId)
+                    if (!extended || (!replacesCurrentCoin && !WalletPolicy.canAccept(currentCount, 1))) {
+                        false
+                    } else {
+                        coinDao.update(coin) == 1
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            _error.value = "Failed to receive coin: ${e.message}"
+            false
+        }
+    }
+
+    private fun isStrictExtension(previousValue: String, incomingValue: String): Boolean {
+        return try {
+            val previous = TokenCodec.decodeBundle(previousValue)
+            val incoming = TokenCodec.decodeBundle(incomingValue)
+            previous.token == incoming.token &&
+                incoming.custody.size > previous.custody.size &&
+                previous.custody.indices.all { index -> previous.custody[index] == incoming.custody[index] }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun updateCoinAndWait(coin: Coin): Boolean {
+        return try {
+            coinDao.update(coin) == 1
+        } catch (e: Exception) {
+            _error.value = "Failed to update coin: ${e.message}"
+            false
+        }
     }
     
     /**
@@ -214,7 +295,7 @@ class CoinRepository private constructor(
         fun getInstance(context: Context): CoinRepository {
             return INSTANCE ?: synchronized(this) {
                 val database = AppDatabase.getDatabase(context)
-                val instance = CoinRepository(database.coinDao())
+                val instance = CoinRepository(database)
                 INSTANCE = instance
                 instance
             }

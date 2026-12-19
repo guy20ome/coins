@@ -31,6 +31,7 @@ import com.coins.location.LocationHelper
 import com.coins.model.Coin
 import com.coins.ui.theme.CoinsPrimary
 import com.coins.viewmodel.CoinsViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -81,11 +82,12 @@ fun SendScreen(
     LaunchedEffect(bluetoothTransfer) {
         bluetoothTransfer.state.collectLatest { state ->
             isScanning = state is BluetoothState.Scanning
-            isConnecting = state is BluetoothState.Connecting
+            if (state is BluetoothState.Connecting) isConnecting = true
         }
     }
     
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     
     fun startBluetoothScan() {
         isScanning = true
@@ -185,8 +187,8 @@ fun SendScreen(
     
     // Filter coins that can be sent (not destroyed, owned by current user)
     LaunchedEffect(coins) {
-        availableCoins = coins.filter { 
-            !it.isDestroyed && (it.ownerId == fullName || it.giverId == fullName)
+        availableCoins = coins.filter {
+            !it.isDestroyed && it.ownerId == viewModel.holderId && it.tokenBundle.isNotBlank()
         }
     }
     
@@ -495,31 +497,66 @@ fun SendScreen(
                         bluetoothTransfer.connectToDevice(
                             device = selectedDevice!!,
                             onConnected = {
-                                isConnecting = false
-                                // Connection established, now send each selected coin
-                                selectedCoinIds.forEach { coinId ->
-                                    val coin = coins.find { it.coinId == coinId }
-                                    coin?.let { targetCoin ->
-                                        bluetoothTransfer.sendCoin(
-                                            coin = targetCoin,
-                                            onSuccess = {
-                                                // Update UI on success
-                                                successMessage = "Successfully sent coin to ${selectedDevice?.name ?: "device"}"
-                                            },
-                                            onError = { error ->
-                                                errorMessage = "Failed to send coin: $error"
-                                            }
-                                        )
+                                scope.launch {
+                                    val remote = bluetoothTransfer.remoteHolder
+                                    if (remote == null) {
+                                        errorMessage = "The receiver identity could not be verified"
+                                        isConnecting = false
+                                        bluetoothTransfer.disconnect()
+                                        return@launch
                                     }
+                                    val ids = selectedCoinIds.toList()
+                                    var failed = false
+                                    ids.forEach { coinId ->
+                                        val coin = coins.find { it.coinId == coinId }
+                                        if (coin == null) {
+                                            failed = true
+                                            errorMessage = "Coin not found"
+                                            return@forEach
+                                        }
+                                        val prepared = viewModel.prepareTransfer(
+                                            coinId = coin.coinId,
+                                            receiverId = remote.id,
+                                            receiverPublicKey = remote.publicKey,
+                                            senderGps = gpsCoordinate,
+                                        )
+                                        if (prepared == null) {
+                                            failed = true
+                                            errorMessage = viewModel.error.value
+                                                ?: "Failed to prepare transfer"
+                                            return@forEach
+                                        }
+                                        val result = CompletableDeferred<String?>()
+                                        bluetoothTransfer.sendCoin(
+                                            coin = prepared,
+                                            onSuccess = { result.complete(null) },
+                                            onError = { error -> result.complete(error) },
+                                        )
+                                        val sendError = result.await()
+                                        if (sendError != null) {
+                                            failed = true
+                                            errorMessage = "Failed to send coin: $sendError"
+                                        } else {
+                                            val saved = viewModel.completeTransfer(prepared)
+                                            if (!saved) {
+                                                failed = true
+                                                errorMessage = viewModel.error.value
+                                                    ?: "Failed to save sent coin"
+                                            }
+                                        }
+                                    }
+                                    selectedCoinIds = emptySet()
+                                    selectedDevice = null
+                                    isConnecting = false
+                                    bluetoothTransfer.disconnect()
+                                    if (!failed) successMessage = "Transfer complete"
                                 }
-                                
-                                // Clear selection
-                                selectedCoinIds = emptySet()
-                                selectedDevice = null
                             },
                             onError = { error ->
-                                isConnecting = false
-                                errorMessage = "Failed to connect: $error"
+                                scope.launch {
+                                    isConnecting = false
+                                    errorMessage = "Failed to connect: $error"
+                                }
                             }
                         )
                     },

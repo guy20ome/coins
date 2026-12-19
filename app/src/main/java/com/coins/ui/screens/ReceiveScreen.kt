@@ -31,8 +31,10 @@ import com.coins.location.LocationHelper
 import com.coins.model.Coin
 import com.coins.ui.theme.CoinsPrimary
 import com.coins.viewmodel.CoinsViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 /**
  * Screen for receiving coins from other users via Bluetooth.
@@ -78,6 +80,7 @@ fun ReceiveScreen(
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
     fun startBluetoothScan() {
         isScanning = true
@@ -117,16 +120,25 @@ fun ReceiveScreen(
         successMessage = "Waiting for the other phone to connect..."
         bluetoothTransfer.startServer(
             onCoinReceived = { coin ->
-                if (coin.isWithin25Km(gpsCoordinate)) {
-                    successMessage = "Received coin: ${coin.coinId}"
-                } else {
-                    errorMessage = "Coin rejected: Not in your geographical zone"
+                val saved = runBlocking(Dispatchers.IO) { viewModel.receiveCoin(coin, gpsCoordinate) }
+                scope.launch {
+                    if (saved) {
+                        successMessage = "Received coin: ${coin.coinId}"
+                    } else {
+                        errorMessage = viewModel.error.value ?: "Coin rejected"
+                    }
                 }
+                saved
             },
             onError = { error ->
-                isReceiving = false
-                errorMessage = error
-            }
+                scope.launch {
+                    isReceiving = false
+                    errorMessage = error
+                }
+            },
+            onStopped = {
+                scope.launch { isReceiving = false }
+            },
         )
     }
 
@@ -345,7 +357,9 @@ fun ReceiveScreen(
 
                         // Filter coins received by this user
                         val receivedCoins = coins.filter {
-                            (it.receiverId == fullName) && !it.isDestroyed
+                            it.receiverId == viewModel.holderId &&
+                                it.ownerId == viewModel.holderId &&
+                                !it.isDestroyed
                         }
 
                         if (receivedCoins.isEmpty()) {
@@ -392,18 +406,21 @@ fun ReceiveScreen(
                                             Button(
                                                 onClick = {
                                                     composeScope.launch {
-                                                        val success = viewModel.destroyCoin(coin.coinId)
+                                                        val success = viewModel.redeemCoin(coin.coinId)
                                                         if (success) {
-                                                            successMessage = "Coin destroyed: ${coin.coinId} (bank transfer will be initiated to Giver)"
+                                                            successMessage = "Redemption confirmed: ${coin.coinId}"
+                                                        } else {
+                                                            errorMessage = viewModel.error.value
+                                                                ?: "Redemption failed"
                                                         }
                                                     }
                                                 },
                                                 modifier = Modifier.fillMaxWidth(),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = MaterialTheme.colorScheme.error
+                                                    containerColor = MaterialTheme.colorScheme.primary
                                                 ),
                                             ) {
-                                                Text("Destroy Coin (Cash Out)")
+                                                Text("Redeem Token Online")
                                             }
                                         }
                                     }

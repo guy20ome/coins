@@ -13,10 +13,14 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.coins.core.Crypto
+import com.coins.core.Holder
+import com.coins.identity.DeviceIdentity
 import com.coins.model.Coin
 import com.coins.model.Wallet
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -33,6 +37,9 @@ import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -48,7 +55,7 @@ val COIN_TRANSFER_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B
  */
 private const val TAG = "BluetoothCoinTransfer"
 private const val CONNECTION_TIMEOUT_MS = 30000L // 30 seconds
-private const val MAX_MESSAGE_SIZE = 1024 * 10 // 10KB
+private const val MAX_MESSAGE_SIZE = 1024 * 1024 // 1MB
 private const val HANDSHAKE_TIMEOUT_MS = 10000L // 10 seconds for handshake
 private const val ACK_TIMEOUT_MS = 5000L // 5 seconds for acknowledgment
 
@@ -56,6 +63,7 @@ private const val ACK_TIMEOUT_MS = 5000L // 5 seconds for acknowledgment
  * Protocol message types
  */
 internal const val MESSAGE_TYPE_HANDSHAKE = "HANDSHAKE"
+internal const val MESSAGE_TYPE_HANDSHAKE_CHALLENGE = "HANDSHAKE_CHALLENGE"
 internal const val MESSAGE_TYPE_HANDSHAKE_RESPONSE = "HANDSHAKE_RESPONSE"
 internal const val MESSAGE_TYPE_ACK = "ACK"
 internal const val MESSAGE_TYPE_NACK = "NACK"
@@ -85,8 +93,23 @@ sealed class TransferResult {
  * Internal message types for the protocol
  */
 internal sealed class ProtocolMessage {
-    data class Handshake(val appName: String = "CoinTransfer") : ProtocolMessage()
-    data class HandshakeResponse(val version: String = "1.0") : ProtocolMessage()
+    data class HandshakeChallenge(val nonce: String = "") : ProtocolMessage()
+    data class Handshake(
+        val appName: String = "CoinTransfer",
+        val holderId: String = "",
+        val publicKey: String = "",
+        val signature: String = "",
+        val nonce: String = "",
+        val challenge: String = "",
+    ) : ProtocolMessage()
+    data class HandshakeResponse(
+        val version: String = "1.0",
+        val holderId: String = "",
+        val publicKey: String = "",
+        val signature: String = "",
+        val nonce: String = "",
+        val challenge: String = "",
+    ) : ProtocolMessage()
     data class Acknowledgment(val messageId: String) : ProtocolMessage()
     data class NegativeAcknowledgment(val messageId: String, val reason: String) : ProtocolMessage()
     data class CoinMessage(val messageId: String, val coin: Coin) : ProtocolMessage()
@@ -99,7 +122,10 @@ internal sealed class ProtocolMessage {
  * This implementation uses RFCOMM sockets for reliable, connection-oriented
  * communication between devices.
  */
-class BluetoothCoinTransfer(private val context: Context) {
+class BluetoothCoinTransfer(
+    private val context: Context,
+    private val identity: DeviceIdentity? = null,
+) {
     
     private val bluetoothAdapter: BluetoothAdapter? by lazy {
         BluetoothAdapter.getDefaultAdapter()
@@ -108,6 +134,10 @@ class BluetoothCoinTransfer(private val context: Context) {
     private var serverSocket: BluetoothServerSocket? = null
     private var clientSocket: BluetoothSocket? = null
     private var connectedThread: ConnectedThread? = null
+
+    @Volatile
+    var remoteHolder: Holder? = null
+        private set
     
     private val coinSerializer = CoinSerializer.instance
     
@@ -117,14 +147,13 @@ class BluetoothCoinTransfer(private val context: Context) {
     // Track discovered devices to avoid duplicates
     private val discoveredDevicesSet = mutableSetOf<String>()
     
-    // Message ID counter for tracking
-    private var messageCounter = 0
+    private val messageCounter = AtomicInteger()
     
     /**
      * Generate a unique message ID
      */
     internal fun generateMessageId(): String {
-        return "msg_${System.currentTimeMillis()}_${++messageCounter}"
+        return "msg_${System.currentTimeMillis()}_${messageCounter.incrementAndGet()}"
     }
     
     /**
@@ -132,14 +161,59 @@ class BluetoothCoinTransfer(private val context: Context) {
      */
     internal fun serializeProtocolMessage(message: ProtocolMessage): String {
         return when (message) {
-            is ProtocolMessage.Handshake -> "$MESSAGE_TYPE_HANDSHAKE:${message.appName}"
-            is ProtocolMessage.HandshakeResponse -> "$MESSAGE_TYPE_HANDSHAKE_RESPONSE:${message.version}"
+            is ProtocolMessage.HandshakeChallenge -> "$MESSAGE_TYPE_HANDSHAKE_CHALLENGE:${message.nonce}"
+            is ProtocolMessage.Handshake -> serializeHandshake(
+                MESSAGE_TYPE_HANDSHAKE,
+                message.appName,
+                message.holderId,
+                message.publicKey,
+                message.signature,
+                message.nonce,
+                message.challenge,
+            )
+            is ProtocolMessage.HandshakeResponse -> serializeHandshake(
+                MESSAGE_TYPE_HANDSHAKE_RESPONSE,
+                message.version,
+                message.holderId,
+                message.publicKey,
+                message.signature,
+                message.nonce,
+                message.challenge,
+            )
             is ProtocolMessage.Acknowledgment -> "$MESSAGE_TYPE_ACK:${message.messageId}"
             is ProtocolMessage.NegativeAcknowledgment -> "$MESSAGE_TYPE_NACK:${message.messageId}:${message.reason}"
             is ProtocolMessage.CoinMessage -> "$MESSAGE_TYPE_COIN:${message.messageId}:${coinSerializer.serialize(message.coin)}"
         }
     }
     
+    private fun serializeHandshake(
+        type: String,
+        name: String,
+        holderId: String,
+        publicKey: String,
+        signature: String,
+        nonce: String = "",
+        challenge: String = "",
+    ): String {
+        if (holderId.isEmpty()) return "$type:$name"
+        if (nonce.isEmpty() && challenge.isEmpty()) {
+            return "$type:$name:$holderId:$publicKey:$signature"
+        }
+        require(nonce.isNotBlank() && challenge.isNotBlank())
+        return "$type:$name:$holderId:$publicKey:$signature:$nonce:$challenge"
+    }
+
+    private fun handshakePayload(
+        type: String,
+        name: String,
+        holderId: String,
+        publicKey: String,
+        nonce: String,
+        challenge: String,
+    ): String {
+        return "$type:$name:$holderId:$publicKey:$nonce:$challenge"
+    }
+
     /**
      * Parse a protocol message from string
      */
@@ -147,8 +221,53 @@ class BluetoothCoinTransfer(private val context: Context) {
         return try {
             val parts = message.split(":", limit = 3)
             when (parts[0]) {
-                MESSAGE_TYPE_HANDSHAKE -> ProtocolMessage.Handshake(parts.getOrElse(1) { "CoinTransfer" })
-                MESSAGE_TYPE_HANDSHAKE_RESPONSE -> ProtocolMessage.HandshakeResponse(parts.getOrElse(1) { "1.0" })
+                MESSAGE_TYPE_HANDSHAKE_CHALLENGE -> {
+                    val challenge = message.split(":")
+                    require(challenge.size == 2 && challenge[1].isNotBlank())
+                    ProtocolMessage.HandshakeChallenge(challenge[1])
+                }
+                MESSAGE_TYPE_HANDSHAKE -> {
+                    val handshake = message.split(":")
+                    when (handshake.size) {
+                        2 -> ProtocolMessage.Handshake(appName = handshake[1])
+                        5 -> ProtocolMessage.Handshake(
+                            appName = handshake[1],
+                            holderId = handshake[2],
+                            publicKey = handshake[3],
+                            signature = handshake[4],
+                        )
+                        7 -> ProtocolMessage.Handshake(
+                            appName = handshake[1],
+                            holderId = handshake[2],
+                            publicKey = handshake[3],
+                            signature = handshake[4],
+                            nonce = handshake[5],
+                            challenge = handshake[6],
+                        )
+                        else -> throw IllegalArgumentException("Invalid handshake")
+                    }
+                }
+                MESSAGE_TYPE_HANDSHAKE_RESPONSE -> {
+                    val handshake = message.split(":")
+                    when (handshake.size) {
+                        2 -> ProtocolMessage.HandshakeResponse(version = handshake[1])
+                        5 -> ProtocolMessage.HandshakeResponse(
+                            version = handshake[1],
+                            holderId = handshake[2],
+                            publicKey = handshake[3],
+                            signature = handshake[4],
+                        )
+                        7 -> ProtocolMessage.HandshakeResponse(
+                            version = handshake[1],
+                            holderId = handshake[2],
+                            publicKey = handshake[3],
+                            signature = handshake[4],
+                            nonce = handshake[5],
+                            challenge = handshake[6],
+                        )
+                        else -> throw IllegalArgumentException("Invalid handshake response")
+                    }
+                }
                 MESSAGE_TYPE_ACK -> ProtocolMessage.Acknowledgment(parts[1])
                 MESSAGE_TYPE_NACK -> ProtocolMessage.NegativeAcknowledgment(parts[1], parts.getOrElse(2) { "Unknown error" })
                 MESSAGE_TYPE_COIN -> {
@@ -298,7 +417,12 @@ class BluetoothCoinTransfer(private val context: Context) {
      * @param onError Callback when an error occurs
      */
     @SuppressLint("MissingPermission")
-    fun startServer(onCoinReceived: (Coin) -> Unit, onError: (String) -> Unit) {
+    fun startServer(
+        onCoinReceived: (Coin) -> Boolean,
+        onError: (String) -> Unit,
+        onStopped: () -> Unit = {},
+    ) {
+        remoteHolder = null
         scope.launch {
             try {
                 if (!hasConnectionPermissions()) {
@@ -324,7 +448,7 @@ class BluetoothCoinTransfer(private val context: Context) {
                 Log.d(TAG, "Starting server")
                 
                 // Create server socket
-                val tempServerSocket = bluetoothAdapter?.listenUsingRfcommWithServiceRecord(
+                val tempServerSocket = bluetoothAdapter?.listenUsingInsecureRfcommWithServiceRecord(
                     "CoinTransferServer",
                     COIN_TRANSFER_UUID
                 )
@@ -337,29 +461,25 @@ class BluetoothCoinTransfer(private val context: Context) {
                 // Atomic assignment
                 serverSocket = tempServerSocket
                 
-                tempServerSocket.let { socket ->
+                try {
                     Log.d(TAG, "Server waiting for connection...")
-                    
-                    // Server loop - keep accepting connections
-                    var shouldContinue = true
-                    while (shouldContinue && !Thread.currentThread().isInterrupted) {
-                        try {
-                            val clientSocket = socket.accept()
-                            Log.d(TAG, "Server accepted connection from ${clientSocket.remoteDevice?.getSafeName()}")
-                            handleConnectedSocket(clientSocket, onCoinReceived, onError) {}
-                        } catch (e: IOException) {
-                            Log.e(TAG, "Error accepting connection", e)
-                            shouldContinue = false
-                        }
+                    val clientSocket = tempServerSocket.accept()
+                    Log.d(TAG, "Server accepted connection from ${clientSocket.remoteDevice?.getSafeName()}")
+                    handleConnectedSocket(clientSocket, false, onCoinReceived, onError) {}
+                    connectedThread?.join()
+                } catch (e: IOException) {
+                    if (serverSocket === tempServerSocket) throw e
+                } finally {
+                    if (serverSocket === tempServerSocket) {
+                        serverSocket = null
+                        _state.tryEmit(BluetoothState.Idle)
                     }
-                    
-                    Log.d(TAG, "Server loop exited")
-                }
-
-                if (serverSocket === tempServerSocket) {
-                    _state.tryEmit(BluetoothState.Error("Bluetooth server stopped unexpectedly", null))
-                    onError("Bluetooth server stopped unexpectedly")
-                    serverSocket = null
+                    try {
+                        tempServerSocket.close()
+                    } catch (e: IOException) {
+                        Log.w(TAG, "Error closing server socket", e)
+                    }
+                    onStopped()
                 }
                 Log.d(TAG, "Server stopped")
                 
@@ -404,9 +524,10 @@ class BluetoothCoinTransfer(private val context: Context) {
     fun connectToDevice(
         device: BluetoothDevice,
         onConnected: () -> Unit,
-        onCoinReceived: (Coin) -> Unit = {},
+        onCoinReceived: (Coin) -> Boolean = { true },
         onError: (String) -> Unit
     ) {
+        remoteHolder = null
         scope.launch {
             try {
                 if (!hasConnectionPermissions()) {
@@ -432,7 +553,7 @@ class BluetoothCoinTransfer(private val context: Context) {
                 Log.d(TAG, "Connecting to device: ${device.getSafeName()}")
                 
                 // Create client socket
-                val socket = device.createRfcommSocketToServiceRecord(COIN_TRANSFER_UUID)
+                val socket = device.createInsecureRfcommSocketToServiceRecord(COIN_TRANSFER_UUID)
                 
                 // Connect with timeout
                 var keepSocketOpen = false
@@ -454,13 +575,27 @@ class BluetoothCoinTransfer(private val context: Context) {
                     clientSocket = socket
                     Log.d(TAG, "Connected to device: ${device.getSafeName()}")
 
-                    val handshakeChannel = Channel<Unit>(Channel.CONFLATED)
-                    handleConnectedSocket(socket, onCoinReceived, onError) {
-                        handshakeChannel.trySend(Unit)
+                    val handshakeChannel = Channel<Result<Unit>>(Channel.CONFLATED)
+                    val handshakeFinished = AtomicBoolean(false)
+                    handleConnectedSocket(
+                        socket,
+                        true,
+                        onCoinReceived,
+                        { error ->
+                            if (handshakeFinished.get()) {
+                                onError(error)
+                            } else {
+                                handshakeChannel.trySend(Result.failure(IOException(error)))
+                            }
+                        },
+                    ) {
+                        handshakeFinished.set(true)
+                        handshakeChannel.trySend(Result.success(Unit))
                     }
                     withTimeout(HANDSHAKE_TIMEOUT_MS) {
-                        handshakeChannel.receive()
+                        handshakeChannel.receive().getOrThrow()
                     }
+                    handshakeFinished.set(true)
 
                     _state.emit(BluetoothState.Connected(device))
                     onConnected()
@@ -494,6 +629,7 @@ class BluetoothCoinTransfer(private val context: Context) {
      * Disconnect from the current device.
      */
     fun disconnect() {
+        remoteHolder = null
         try {
             clientSocket?.close()
             Log.d(TAG, "Client socket closed")
@@ -513,11 +649,12 @@ class BluetoothCoinTransfer(private val context: Context) {
      */
     private fun handleConnectedSocket(
         socket: BluetoothSocket,
-        onCoinReceived: (Coin) -> Unit,
+        isSender: Boolean,
+        onCoinReceived: (Coin) -> Boolean,
         onError: (String) -> Unit,
         onHandshakeComplete: () -> Unit
     ) {
-        connectedThread = ConnectedThread(socket, onCoinReceived, onError, onHandshakeComplete)
+        connectedThread = ConnectedThread(socket, isSender, onCoinReceived, onError, onHandshakeComplete)
         connectedThread?.start()
     }
     
@@ -531,64 +668,54 @@ class BluetoothCoinTransfer(private val context: Context) {
      */
     fun sendCoin(coin: Coin, onSuccess: () -> Unit, onError: (String) -> Unit) {
         scope.launch {
+            val messageId = generateMessageId()
+            val thread = connectedThread
             try {
                 if (clientSocket == null) {
                     _transferChannel.send(TransferResult.Error("Not connected to any device"))
                     onError("Not connected to any device")
                     return@launch
                 }
-                
-                if (connectedThread == null) {
+                if (thread == null) {
                     _transferChannel.send(TransferResult.Error("No active connection thread"))
                     onError("No active connection thread")
                     return@launch
                 }
-                
-                // Validate coin before sending
                 if (coin.coinId.isEmpty() || coin.giverId.isEmpty()) {
                     _transferChannel.send(TransferResult.Error("Invalid coin data"))
                     onError("Invalid coin data")
                     return@launch
                 }
-                
+
                 Log.d(TAG, "Sending coin with protocol: ${coin.coinId}")
                 _state.emit(BluetoothState.Transferring(coin.coinId, 0))
-                
-                // Send coin with protocol and wait for ACK
-                val messageId = generateMessageId()
-                
-                // Use a channel to wait for ACK/NACK
                 val ackChannel = Channel<Pair<Boolean, String?>>(Channel.UNLIMITED)
-                
-                // Register callback with connected thread
-                connectedThread?.sendCoinMessage(coin) { success, errorMessage ->
-                    scope.launch {
-                        ackChannel.send(success to errorMessage)
-                    }
+                thread.sendCoinMessage(coin, messageId) { success, errorMessage ->
+                    ackChannel.trySend(success to errorMessage)
                 }
-                
-                // Wait for ACK/NACK with timeout
+
                 try {
-                    withTimeout(ACK_TIMEOUT_MS) {
-                        val (success, errorMessage) = ackChannel.receive()
-                        if (success) {
-                            Log.d(TAG, "Coin acknowledged: ${coin.coinId}")
-                            _state.emit(BluetoothState.TransferComplete(coin.coinId))
-                            _transferChannel.send(TransferResult.Success(coin))
-                            onSuccess()
-                        } else {
-                            Log.e(TAG, "Coin rejected: ${coin.coinId}, reason: $errorMessage")
-                            _transferChannel.send(TransferResult.Error(errorMessage ?: "Transfer rejected"))
-                            onError(errorMessage ?: "Transfer rejected")
-                        }
+                    val (success, errorMessage) = withTimeout(ACK_TIMEOUT_MS) {
+                        ackChannel.receive()
+                    }
+                    if (success) {
+                        Log.d(TAG, "Coin acknowledged: ${coin.coinId}")
+                        _state.emit(BluetoothState.TransferComplete(coin.coinId))
+                        _transferChannel.send(TransferResult.Success(coin))
+                        onSuccess()
+                    } else {
+                        Log.e(TAG, "Coin rejected: ${coin.coinId}, reason: $errorMessage")
+                        _transferChannel.send(TransferResult.Error(errorMessage ?: "Transfer rejected"))
+                        onError(errorMessage ?: "Transfer rejected")
                     }
                 } catch (e: TimeoutCancellationException) {
+                    thread.cancelPendingAck(messageId)
                     Log.e(TAG, "ACK timeout for coin: ${coin.coinId}")
                     _transferChannel.send(TransferResult.Error("Transfer timeout: No acknowledgment received"))
-                    onError("Transfer timeout: No acknowledgment received after ${ACK_TIMEOUT_MS}ms")
+                    onError("Transfer outcome is unknown; check the receiver before retrying")
                 }
-                
             } catch (e: Exception) {
+                thread?.cancelPendingAck(messageId)
                 Log.e(TAG, "Error sending coin", e)
                 _transferChannel.send(TransferResult.Error("Error sending coin: ${e.message}"))
                 onError("Error sending coin: ${e.message}")
@@ -728,20 +855,21 @@ class BluetoothCoinTransfer(private val context: Context) {
     @SuppressLint("MissingPermission")
     private inner class ConnectedThread(
         private val socket: BluetoothSocket,
-        private val onCoinReceived: (Coin) -> Unit,
+        private val isSender: Boolean,
+        private val onCoinReceived: (Coin) -> Boolean,
         private val onError: (String) -> Unit,
         private val onHandshakeComplete: () -> Unit
     ) : Thread() {
         
+        @Volatile
         private var isRunning = true
         private var inputStream: InputStream? = null
         private var outputStream: java.io.OutputStream? = null
         @Volatile
         private var handshakeComplete = false
-        private var isSender = false
-        
-        // Map of message IDs to callbacks for ACK/NACK
-        private val pendingAcks = mutableMapOf<String, (Boolean, String?) -> Unit>()
+        private val localNonce = Crypto.newNonce()
+        private var remoteNonce: String? = null
+        private val pendingAcks = ConcurrentHashMap<String, (Boolean, String?) -> Unit>()
         
         override fun run() {
             try {
@@ -752,14 +880,9 @@ class BluetoothCoinTransfer(private val context: Context) {
                 
                 Log.d(TAG, "ConnectedThread started for ${socket.remoteDevice?.getSafeName()}")
                 
-                // Determine if we're the sender (initiated connection) or receiver
-                isSender = socket == clientSocket
-                
-                // If we're the receiver (server), wait for handshake from sender
-                // If we're the sender (client), send handshake
-                if (isSender) {
-                    // Sender: send handshake
-                    sendHandshake()
+                if (!isSender && !sendHandshakeChallenge()) {
+                    isRunning = false
+                    return
                 }
                 
                 // Main read loop
@@ -807,36 +930,82 @@ class BluetoothCoinTransfer(private val context: Context) {
             try {
                 val protocolMessage = parseProtocolMessage(message)
                 when (protocolMessage) {
+                    is ProtocolMessage.HandshakeChallenge -> {
+                        require(isSender && !handshakeComplete && remoteNonce == null)
+                        remoteNonce = protocolMessage.nonce
+                        check(sendHandshake()) { "Unable to send signed handshake" }
+                    }
                     is ProtocolMessage.Handshake -> {
                         Log.d(TAG, "Received handshake from ${socket.remoteDevice?.getSafeName()}")
-                        // Receiver: respond to handshake
-                        if (!isSender && !handshakeComplete) {
-                            sendHandshakeResponse()
-                            handshakeComplete = true
-                            _state.tryEmit(BluetoothState.Connected(socket.remoteDevice))
-                            onHandshakeComplete()
-                        }
+                        require(!isSender && !handshakeComplete)
+                        require(protocolMessage.appName == "CoinTransfer")
+                        verifyRemoteHolder(
+                            protocolMessage.holderId,
+                            protocolMessage.publicKey,
+                            protocolMessage.signature,
+                            handshakePayload(
+                                MESSAGE_TYPE_HANDSHAKE,
+                                protocolMessage.appName,
+                                protocolMessage.holderId,
+                                protocolMessage.publicKey,
+                                protocolMessage.nonce,
+                                protocolMessage.challenge,
+                            ),
+                            protocolMessage.nonce,
+                            protocolMessage.challenge,
+                            null,
+                            localNonce,
+                        )
+                        remoteNonce = protocolMessage.nonce
+                        check(sendHandshakeResponse()) { "Unable to send signed handshake response" }
+                        handshakeComplete = true
+                        _state.tryEmit(BluetoothState.Connected(socket.remoteDevice))
+                        onHandshakeComplete()
                     }
                     is ProtocolMessage.HandshakeResponse -> {
                         Log.d(TAG, "Received handshake response")
-                        // Sender: handshake complete
-                        if (isSender && !handshakeComplete) {
-                            handshakeComplete = true
-                            _state.tryEmit(BluetoothState.Connected(socket.remoteDevice))
-                            onHandshakeComplete()
-                        }
+                        require(isSender && !handshakeComplete)
+                        require(protocolMessage.version == "1.0")
+                        val expectedChallenge = remoteNonce
+                            ?: throw IllegalArgumentException("Missing handshake challenge")
+                        verifyRemoteHolder(
+                            protocolMessage.holderId,
+                            protocolMessage.publicKey,
+                            protocolMessage.signature,
+                            handshakePayload(
+                                MESSAGE_TYPE_HANDSHAKE_RESPONSE,
+                                protocolMessage.version,
+                                protocolMessage.holderId,
+                                protocolMessage.publicKey,
+                                protocolMessage.nonce,
+                                protocolMessage.challenge,
+                            ),
+                            protocolMessage.nonce,
+                            protocolMessage.challenge,
+                            localNonce,
+                            expectedChallenge,
+                        )
+                        handshakeComplete = true
+                        _state.tryEmit(BluetoothState.Connected(socket.remoteDevice))
+                        onHandshakeComplete()
                     }
                     is ProtocolMessage.CoinMessage -> {
                         Log.d(TAG, "Received coin: ${protocolMessage.coin.coinId} with messageId: ${protocolMessage.messageId}")
+                        if (!handshakeComplete) {
+                            sendNack(protocolMessage.messageId, "Bluetooth handshake is not complete")
+                            return
+                        }
                         // Validate coin
                         if (protocolMessage.coin.coinId.isNotEmpty() && protocolMessage.coin.giverId.isNotEmpty()) {
-                            // Send ACK with the messageId from the received message
-                            sendAck(protocolMessage.messageId)
-                            
-                            // Notify callbacks
-                            _state.tryEmit(BluetoothState.CoinReceived(protocolMessage.coin))
-                            onCoinReceived(protocolMessage.coin)
-                            _transferChannel.trySend(TransferResult.Success(protocolMessage.coin))
+                            val accepted = onCoinReceived(protocolMessage.coin)
+                            if (accepted) {
+                                sendAck(protocolMessage.messageId)
+                                _state.tryEmit(BluetoothState.CoinReceived(protocolMessage.coin))
+                                _transferChannel.trySend(TransferResult.Success(protocolMessage.coin))
+                            } else {
+                                sendNack(protocolMessage.messageId, "Coin rejected")
+                                _transferChannel.trySend(TransferResult.Error("Coin rejected"))
+                            }
                         } else {
                             Log.e(TAG, "Received invalid coin data")
                             sendNack(protocolMessage.messageId, "Invalid coin data")
@@ -846,14 +1015,12 @@ class BluetoothCoinTransfer(private val context: Context) {
                     is ProtocolMessage.Acknowledgment -> {
                         Log.d(TAG, "Received ACK for ${protocolMessage.messageId}")
                         // Notify waiting callback
-                        pendingAcks[protocolMessage.messageId]?.invoke(true, null)
-                        pendingAcks.remove(protocolMessage.messageId)
+                        pendingAcks.remove(protocolMessage.messageId)?.invoke(true, null)
                     }
                     is ProtocolMessage.NegativeAcknowledgment -> {
                         Log.e(TAG, "Received NACK for ${protocolMessage.messageId}: ${protocolMessage.reason}")
                         // Notify waiting callback
-                        pendingAcks[protocolMessage.messageId]?.invoke(false, protocolMessage.reason)
-                        pendingAcks.remove(protocolMessage.messageId)
+                        pendingAcks.remove(protocolMessage.messageId)?.invoke(false, protocolMessage.reason)
                     }
                     null -> {
                         Log.e(TAG, "Received unknown message: $message")
@@ -863,50 +1030,123 @@ class BluetoothCoinTransfer(private val context: Context) {
             } catch (e: Exception) {
                 Log.e(TAG, "Error processing protocol message", e)
                 onError("Error processing message: ${e.message}")
+                if (!handshakeComplete) {
+                    isRunning = false
+                    cleanup()
+                }
             }
         }
         
-        /**
-         * Send handshake message (called by sender)
-         */
-        private fun sendHandshake() {
+        private fun verifyRemoteHolder(
+            holderId: String,
+            publicKey: String,
+            signature: String,
+            payload: String,
+            nonce: String,
+            challenge: String,
+            expectedNonce: String?,
+            expectedChallenge: String,
+        ) {
+            require(holderId.isNotBlank() && publicKey.isNotBlank() && signature.isNotBlank())
+            require(nonce.isNotBlank() && challenge.isNotBlank())
+            require(challenge == expectedChallenge) { "Handshake challenge mismatch" }
+            if (expectedNonce != null) require(nonce == expectedNonce) { "Handshake nonce mismatch" }
+            require(holderId == Crypto.fingerprint(publicKey))
+            require(Crypto.verify(publicKey, payload, signature)) { "Invalid holder signature" }
+            if (identity != null) require(identity.trust(holderId, publicKey)) { "Untrusted holder" }
+            remoteHolder = Holder(holderId, publicKey)
+        }
+
+        private fun sendHandshakeChallenge(): Boolean {
             try {
-                val handshake = ProtocolMessage.Handshake()
-                val message = serializeProtocolMessage(handshake)
-                outputStream?.write("$message$MESSAGE_DELIMITER".toByteArray(Charsets.UTF_8))
-                outputStream?.flush()
+                writeProtocolMessage(ProtocolMessage.HandshakeChallenge(localNonce))
+                return true
+            } catch (e: Exception) {
+                Log.e(TAG, "Error sending handshake challenge", e)
+                onError("Error sending handshake challenge: ${e.message}")
+                return false
+            }
+        }
+
+        private fun sendHandshake(): Boolean {
+            try {
+                val currentIdentity = identity
+                    ?: throw IOException("A signed holder identity is required")
+                val challenge = remoteNonce
+                    ?: throw IOException("Missing handshake challenge")
+                val holderId = currentIdentity.holderId
+                val publicKey = currentIdentity.publicKey
+                val payload = handshakePayload(
+                    MESSAGE_TYPE_HANDSHAKE,
+                    "CoinTransfer",
+                    holderId,
+                    publicKey,
+                    localNonce,
+                    challenge,
+                )
+                writeProtocolMessage(
+                    ProtocolMessage.Handshake(
+                        holderId = holderId,
+                        publicKey = publicKey,
+                        signature = currentIdentity.sign(payload),
+                        nonce = localNonce,
+                        challenge = challenge,
+                    )
+                )
                 Log.d(TAG, "Sent handshake")
-                
-                // Start handshake timeout
-                // Note: In a real implementation, we'd wait for response here
-                // For now, we just mark it as complete after sending
-                // The actual handshake completion is handled in processProtocolMessage
-            } catch (e: IOException) {
+                return true
+            } catch (e: Exception) {
                 Log.e(TAG, "Error sending handshake", e)
                 onError("Error sending handshake: ${e.message}")
+                return false
             }
         }
-        
-        /**
-         * Send handshake response (called by receiver)
-         */
-        private fun sendHandshakeResponse() {
+
+        private fun sendHandshakeResponse(): Boolean {
             try {
-                val response = ProtocolMessage.HandshakeResponse()
-                val message = serializeProtocolMessage(response)
-                outputStream?.write("$message$MESSAGE_DELIMITER".toByteArray(Charsets.UTF_8))
-                outputStream?.flush()
+                val currentIdentity = identity
+                    ?: throw IOException("A signed holder identity is required")
+                val nonce = remoteNonce
+                    ?: throw IOException("Missing handshake nonce")
+                val holderId = currentIdentity.holderId
+                val publicKey = currentIdentity.publicKey
+                val payload = handshakePayload(
+                    MESSAGE_TYPE_HANDSHAKE_RESPONSE,
+                    "1.0",
+                    holderId,
+                    publicKey,
+                    nonce,
+                    localNonce,
+                )
+                writeProtocolMessage(
+                    ProtocolMessage.HandshakeResponse(
+                        holderId = holderId,
+                        publicKey = publicKey,
+                        signature = currentIdentity.sign(payload),
+                        nonce = nonce,
+                        challenge = localNonce,
+                    )
+                )
                 Log.d(TAG, "Sent handshake response")
-            } catch (e: IOException) {
+                return true
+            } catch (e: Exception) {
                 Log.e(TAG, "Error sending handshake response", e)
                 onError("Error sending handshake response: ${e.message}")
+                return false
             }
+        }
+
+        private fun writeProtocolMessage(message: ProtocolMessage) {
+            val serialized = serializeProtocolMessage(message)
+            val stream = outputStream ?: throw IOException("Bluetooth stream is not ready")
+            stream.write("$serialized$MESSAGE_DELIMITER".toByteArray(Charsets.UTF_8))
+            stream.flush()
         }
         
         /**
          * Send a coin message with tracking
          */
-        fun sendCoinMessage(coin: Coin, onAck: (Boolean, String?) -> Unit) {
+        fun sendCoinMessage(coin: Coin, messageId: String, onAck: (Boolean, String?) -> Unit) {
             try {
                 if (!handshakeComplete) {
                     onAck(false, "Bluetooth handshake is not complete")
@@ -917,20 +1157,21 @@ class BluetoothCoinTransfer(private val context: Context) {
                     onAck(false, "Bluetooth connection is not ready")
                     return
                 }
-                val messageId = generateMessageId()
                 val coinMessage = ProtocolMessage.CoinMessage(messageId, coin)
                 val message = serializeProtocolMessage(coinMessage)
-                
-                // Store callback for ACK/NACK
                 pendingAcks[messageId] = onAck
-                
                 stream.write("$message$MESSAGE_DELIMITER".toByteArray(Charsets.UTF_8))
                 stream.flush()
                 Log.d(TAG, "Sent coin message with ID: $messageId")
             } catch (e: IOException) {
+                pendingAcks.remove(messageId)
                 Log.e(TAG, "Error sending coin message", e)
                 onAck(false, "Error sending coin: ${e.message}")
             }
+        }
+
+        fun cancelPendingAck(messageId: String) {
+            pendingAcks.remove(messageId)
         }
         
         /**
@@ -972,7 +1213,9 @@ class BluetoothCoinTransfer(private val context: Context) {
         
         private fun cleanup() {
             Log.d(TAG, "Cleaning up ConnectedThread")
+            val pending = pendingAcks.entries.toList()
             pendingAcks.clear()
+            pending.forEach { entry -> entry.value(false, "Bluetooth connection closed") }
             try {
                 inputStream?.close()
             } catch (e: IOException) {
@@ -1151,6 +1394,7 @@ class BluetoothCoinTransfer(private val context: Context) {
         stopDiscovery()
         disconnect()
         _transferChannel.close()
+        scope.cancel()
     }
     
     companion object {
@@ -1161,7 +1405,7 @@ class BluetoothCoinTransfer(private val context: Context) {
          * @return A new BluetoothCoinTransfer instance
          */
         fun create(context: Context): BluetoothCoinTransfer {
-            return BluetoothCoinTransfer(context).apply {
+            return BluetoothCoinTransfer(context, DeviceIdentity(context)).apply {
                 registerBluetoothStateReceiver()
             }
         }
