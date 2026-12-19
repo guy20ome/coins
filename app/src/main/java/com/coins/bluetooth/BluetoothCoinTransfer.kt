@@ -1018,7 +1018,7 @@ class BluetoothCoinTransfer(private val context: Context) {
         }
 
         // Step 2: Find the coin in the sender's wallet
-        val coin = senderWallet.getAllCoins().find { it.generateCoinId() == coinId }
+        val coin = senderWallet.getAllCoins().find { it.coinId == coinId }
             ?: run {
                 _transferChannel.send(TransferResult.Error("Coin not found in sender's wallet"))
                 return@withContext false

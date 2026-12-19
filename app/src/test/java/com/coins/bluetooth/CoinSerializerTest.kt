@@ -112,6 +112,20 @@ class CoinSerializerTest {
     }
 
     @Test
+    fun `test deserialize coin without a token ID returns null`() {
+        val coin = serializer.deserialize("""{"amountCents":100}""")
+
+        assertNull(coin)
+    }
+
+    @Test
+    fun `test deserialize coin with a blank token ID returns null`() {
+        val coin = serializer.deserialize("""{"coinId":" ","amountCents":100}""")
+
+        assertNull(coin)
+    }
+
+    @Test
     fun `test deserialize invalid JSON returns null`() {
         val invalidJson = "not valid json {"
         

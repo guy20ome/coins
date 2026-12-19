@@ -118,7 +118,7 @@ fun ReceiveScreen(
         bluetoothTransfer.startServer(
             onCoinReceived = { coin ->
                 if (coin.isWithin25Km(gpsCoordinate)) {
-                    successMessage = "Received coin: ${coin.generateCoinId()}"
+                    successMessage = "Received coin: ${coin.coinId}"
                 } else {
                     errorMessage = "Coin rejected: Not in your geographical zone"
                 }
@@ -372,7 +372,7 @@ fun ReceiveScreen(
                                                 .padding(12.dp),
                                         ) {
                                             Text(
-                                                text = "Coin ID: ${coin.generateCoinId().take(30)}${if (coin.generateCoinId().length > 30) "..." else ""}",
+                                                text = "Coin ID: ${coin.coinId.take(30)}${if (coin.coinId.length > 30) "..." else ""}",
                                                 style = MaterialTheme.typography.bodyMedium,
                                             )
                                             Text(
@@ -394,7 +394,7 @@ fun ReceiveScreen(
                                                     composeScope.launch {
                                                         val success = viewModel.destroyCoin(coin.coinId)
                                                         if (success) {
-                                                            successMessage = "Coin destroyed: ${coin.generateCoinId()} (bank transfer will be initiated to Giver)"
+                                                            successMessage = "Coin destroyed: ${coin.coinId} (bank transfer will be initiated to Giver)"
                                                         }
                                                     }
                                                 },

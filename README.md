@@ -6,7 +6,7 @@ the people willing to give/receive coins will give a payment method.
 the people just using coins just need the app.
 
 Giver : 
-- You can change up to 25€ in coins of 1€ , each unique coinid containing the position,and your unique giverid.
+- You can change up to 25€ in coins of 1€, each with an immutable UUID token ID; location and giver ID are stored separately.
 - You can send x number of coins to any User.
 - As long as the coins are not destroyed by a Receiver, you cannot change more coins.
 - The coins wallet shows the generated coins, the sent coins and the destroyed coins, the sum(generated+sent-destroyed) must be bellow 25
@@ -24,7 +24,7 @@ Starting the application the user must
 - provide access to the localisation
 
 Coin Generation
-- each coin has a unique identifier based on the full name of the user, the location where it is generated and the time it is generated
+- each coin has an immutable UUID token identifier; full name, location, giver, and timestamp are stored as separate metadata
 - when a user send a coin to another user, the location of the receiver is checked against the location of the coins
 
 Sending coins

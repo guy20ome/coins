@@ -453,7 +453,7 @@ class BluetoothCoinTransferTest {
         if (coin != null) {
             // Try to transfer to London (should fail - too far)
             val result = bluetoothTransfer.transferCoin(
-                senderWallet, receiverWallet, coin.generateCoinId(), parisGps, londonGps
+                senderWallet, receiverWallet, coin.coinId, parisGps, londonGps
             )
 
             assertFalse("Transfer should fail when receiver is too far", result)
@@ -473,7 +473,7 @@ class BluetoothCoinTransferTest {
         if (coin != null) {
             // Transfer to nearby receiver (same location)
             val result = bluetoothTransfer.transferCoin(
-                senderWallet, receiverWallet, coin.generateCoinId(), gps, gps
+                senderWallet, receiverWallet, coin.coinId, gps, gps
             )
 
             assertTrue("Transfer should succeed for valid coin and location", result)

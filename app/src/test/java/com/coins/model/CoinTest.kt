@@ -13,31 +13,31 @@ import org.junit.Test
 class CoinTest {
 
     @Test
-    fun testGenerateCoinId() {
-        val fullName = "John Doe"
-        val gpsCoordinate = "48.8566,2.3522"
-        val timestamp = System.currentTimeMillis()
-        val giverId = "GIVER123"
-        val receiverId = "RECEIVER456"
-
-        val coin = Coin(
-            fullName = fullName,
-            gpsCoordinate = gpsCoordinate,
-            timestamp = timestamp,
-            giverId = giverId,
-            receiverId = receiverId
+    fun testCoinIdIsImmutableAndUnique() {
+        val firstCoin = Coin(
+            fullName = "John Doe",
+            gpsCoordinate = "48.8566,2.3522",
+            giverId = "GIVER123"
+        )
+        val secondCoin = Coin(
+            fullName = "John Doe",
+            gpsCoordinate = "48.8566,2.3522",
+            giverId = "GIVER123"
         )
 
-        val coinId = coin.generateCoinId()
-        assertTrue(coinId.contains(fullName))
-        assertTrue(coinId.contains(gpsCoordinate))
-        // Check that the timestamp is formatted as YYYYMMDDHHMMSS (14 digits)
-        val timestampPattern = "\\d{14}".toRegex()
-        assertTrue("Coin ID should contain 14-digit timestamp", timestampPattern.containsMatchIn(coinId))
-        // Check that it contains giverId
-        assertTrue("Coin ID should contain giverId", coinId.contains(giverId))
-        // Check that it contains receiverId
-        assertTrue("Coin ID should contain receiverId", coinId.contains(receiverId))
+        val originalId = firstCoin.coinId
+        assertTrue(originalId.isNotBlank())
+        assertEquals(originalId, java.util.UUID.fromString(originalId).toString())
+        assertFalse(originalId == secondCoin.coinId)
+
+        firstCoin.markAsSent("RECEIVER456")
+
+        assertEquals(originalId, firstCoin.coinId)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testCoinIdCannotBeBlank() {
+        Coin(coinId = " ")
     }
 
     @Test
@@ -120,7 +120,7 @@ class CoinTest {
         val transferSuccess = com.coins.bluetooth.BluetoothCoinTransfer(context).transferCoin(
             senderWallet = senderWallet,
             receiverWallet = receiverWallet,
-            coinId = coin!!.generateCoinId(),
+            coinId = coin!!.coinId,
             senderGps = parisGps,
             receiverGps = parisGps
         )
@@ -150,13 +150,24 @@ class CoinTest {
 
         // Try to send the coin to a receiver in a different zone
         val sendSuccess = senderWallet.sendCoin(
-            coinId = coin!!.generateCoinId(),
+            coinId = coin!!.coinId,
             receiverId = receiverWallet.userId,
             receiverGps = lyonGps
         )
 
         assertFalse(sendSuccess)
         assertEquals(1, senderWallet.calculateCurrentValue()) // Coin not sent
+    }
+
+    @Test
+    fun testWalletRejectsDuplicateCoinId() {
+        val wallet = Wallet(userId = "USER123", fullName = "John Doe")
+        val gpsCoordinate = "48.8566,2.3522"
+        val coin = Coin(coinId = "duplicate-token", gpsCoordinate = gpsCoordinate)
+
+        assertTrue(wallet.receiveCoin(coin, gpsCoordinate))
+        assertFalse(wallet.receiveCoin(coin.copy(), gpsCoordinate))
+        assertEquals(1, wallet.calculateCurrentValue())
     }
 
     @Test
@@ -171,7 +182,7 @@ class CoinTest {
         assertNotNull(coin)
 
         // Destroy the coin
-        val destroySuccess = wallet.destroyCoin(coin!!.generateCoinId())
+        val destroySuccess = wallet.destroyCoin(coin!!.coinId)
         assertTrue(destroySuccess)
         assertEquals(0, wallet.calculateCurrentValue())
     }

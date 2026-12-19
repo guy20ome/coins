@@ -43,9 +43,10 @@ class CoinSerializer {
     fun deserialize(json: String): Coin? {
         return try {
             val map = parseJsonObject(json) ?: return null
+            val coinId = map["coinId"]?.takeIf { it.isNotBlank() } ?: return null
 
             Coin(
-                coinId = map["coinId"] ?: "",
+                coinId = coinId,
                 amountCents = map["amountCents"]?.toIntOrNull() ?: 100,
                 giverId = map["giverId"] ?: "",
                 ownerId = map["ownerId"],

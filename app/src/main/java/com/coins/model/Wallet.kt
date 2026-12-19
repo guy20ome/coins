@@ -71,6 +71,10 @@ data class Wallet(
             return false // Receiver is not in the valid zone
         }
 
+        if ((generatedCoins + sentCoins + destroyedCoins).any { it.coinId == coin.coinId }) {
+            return false
+        }
+
         generatedCoins.add(coin)
         return true
     }
@@ -118,8 +122,8 @@ data class Wallet(
      * @return The coin if found, null otherwise.
      */
     private fun findCoinById(coinId: String): Coin? {
-        return generatedCoins.find { it.generateCoinId() == coinId } ?:
-               sentCoins.find { it.generateCoinId() == coinId }
+        return generatedCoins.find { it.coinId == coinId } ?:
+               sentCoins.find { it.coinId == coinId }
     }
 
     /**

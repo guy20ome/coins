@@ -169,7 +169,7 @@ fun HomeScreen(
                     ) {
                         items(coins) { coin ->
                             Text(
-                                text = "Coin: €${coin.amountCents / 100} (ID: ${coin.generateCoinId()})",
+                                text = "Coin: €${coin.amountCents / 100} (ID: ${coin.coinId})",
                                 modifier = Modifier.padding(vertical = 4.dp),
                             )
                         }

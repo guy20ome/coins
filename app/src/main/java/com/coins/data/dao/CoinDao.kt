@@ -19,13 +19,13 @@ interface CoinDao {
     /**
      * Insert a single coin.
      */
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(coin: Coin): Long
     
     /**
      * Insert multiple coins.
      */
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAll(coins: List<Coin>): List<Long>
     
     /**
@@ -147,9 +147,7 @@ interface CoinDao {
     @Query("DELETE FROM coins")
     suspend fun deleteAll(): Int
     
-    /**
-     * Get coins by generated coin ID (the formatted ID).
-     */
-    @Query("SELECT * FROM coins WHERE :coinId LIKE '%' || fullName || '%' AND :coinId LIKE '%' || gpsCoordinate || '%' LIMIT 1")
+    @Deprecated("Use getById", ReplaceWith("getById(coinId)"))
+    @Query("SELECT * FROM coins WHERE coinId = :coinId LIMIT 1")
     suspend fun getByGeneratedId(coinId: String): Coin?
 }

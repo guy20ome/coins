@@ -85,7 +85,7 @@ class CoinsViewModel(
                         status = com.coins.model.CoinStatus.GENERATED,
                     )
                     coinsToAdd.add(coin)
-                    println("Generated coin: ${coin.generateCoinId()}")
+                    println("Generated coin: ${coin.coinId}")
                 }
                 
                 repository.addCoins(coinsToAdd)
@@ -108,7 +108,7 @@ class CoinsViewModel(
      */
     suspend fun sendCoin(coinId: String, receiverId: String, receiverGps: String, senderGps: String): Boolean {
         return try {
-            val coin = repository.getCoinByGeneratedId(coinId) ?: return false
+            val coin = repository.getCoinById(coinId) ?: return false
             
             // Validate geographical zone
             if (!coin.isWithin25Km(receiverGps)) {
@@ -169,7 +169,7 @@ class CoinsViewModel(
      */
     suspend fun destroyCoin(coinId: String): Boolean {
         return try {
-            val coin = repository.getCoinByGeneratedId(coinId) ?: return false
+            val coin = repository.getCoinById(coinId) ?: return false
             coin.markAsDestroyed()
             repository.updateCoin(coin)
             

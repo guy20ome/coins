@@ -327,7 +327,7 @@ fun SendScreen(
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Column {
                                                 Text(
-                                                    text = "Coin ID: ${coin.generateCoinId().take(30)}${if (coin.generateCoinId().length > 30) "..." else ""}",
+                                                    text = "Coin ID: ${coin.coinId.take(30)}${if (coin.coinId.length > 30) "..." else ""}",
                                                     style = MaterialTheme.typography.bodyMedium,
                                                 )
                                                 Text(
@@ -498,7 +498,7 @@ fun SendScreen(
                                 isConnecting = false
                                 // Connection established, now send each selected coin
                                 selectedCoinIds.forEach { coinId ->
-                                    val coin = coins.find { it.coinId == coinId || it.generateCoinId() == coinId }
+                                    val coin = coins.find { it.coinId == coinId }
                                     coin?.let { targetCoin ->
                                         bluetoothTransfer.sendCoin(
                                             coin = targetCoin,

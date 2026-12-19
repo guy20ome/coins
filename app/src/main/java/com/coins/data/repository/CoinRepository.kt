@@ -160,16 +160,9 @@ class CoinRepository private constructor(
         }
     }
     
-    /**
-     * Get a coin by its generated ID (formatted ID).
-     */
+    @Deprecated("Use getCoinById", ReplaceWith("getCoinById(generatedId)"))
     suspend fun getCoinByGeneratedId(generatedId: String): Coin? {
-        return try {
-            coinDao.getByGeneratedId(generatedId)
-        } catch (e: Exception) {
-            _error.value = "Failed to get coin: ${e.message}"
-            null
-        }
+        return getCoinById(generatedId)
     }
     
     /**
